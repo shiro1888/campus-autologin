@@ -50,9 +50,9 @@
               return;
             }
             resolve({
-              account: (s && s.account) || '',
-              password: (s && s.password) || '',
-              isp: (s && s.isp) || '1',
+              account: (s && typeof s.account === 'string') ? s.account.trim() : '',
+              password: (s && typeof s.password === 'string') ? s.password : '',
+              isp: (s && /^[1-4]$/.test(String(s.isp))) ? String(s.isp) : '1',
               enabled: !s || s.contentAutoFill !== false,
               // 用户手动注销后暂停一切自动登录（含本脚本的自动填单），
               // 否则断网被跳转到门户时这里又会把人登回去，注销依然无效。
@@ -186,7 +186,7 @@
         // clearTimeout，若服务器先发 header 再拖住 body，Promise 会永久挂起。
         return resp.arrayBuffer().then(function (buf) {
           const ct = String(resp.headers && resp.headers.get ? (resp.headers.get('content-type') || '') : '');
-          const m = /charset\s*=\s*"?([\w-]+)"?/i.exec(ct);
+          const m = /charset\s*=\s*["']?([\w-]+)["']?/i.exec(ct);
           return decodePortalBytes(new Uint8Array(buf), m ? m[1] : '');
         });
       })
@@ -235,7 +235,8 @@
 
   /** 同源查询在线状态 */
   function checkStatus() {
-    return fetchPortalText('/drcom/chkstatus?callback=dr1001&v=' + Date.now() + '&lang=zh&jsVersion=' + JS_VERSION)
+    const nonce = Date.now() + '' + Math.floor(Math.random() * 1000);
+    return fetchPortalText('/drcom/chkstatus?callback=dr1001&v=' + nonce + '&lang=zh&jsVersion=' + JS_VERSION)
       .then(function (t) {
         const d = parseJsonp(t);
         return d ? Number(d.result) === 1 : false;
@@ -255,7 +256,10 @@
         const d = parseJsonp(t);
         if (d) {
           const code = String(d.result);
-          const rawMsg = String(d.msga || d.msg || '');
+          const rawMsg = [d.msga, d.msg]
+            .filter(function (v) { return v != null && String(v).trim() !== ''; })
+            .join(' ')
+            .trim();
           // 「该 IP 已经在线」不是失败：门户在说会话是好的（与 background.js 对齐）。
           // 否则兜底登录会把一个本来就成功的会话显示成「登录失败」。
           if (/ip has been online/i.test(rawMsg)) return { ok: true, msg: '' };
@@ -382,7 +386,7 @@
     (function poll() {
       const hasUser = document.querySelector('input[name="DDDDD"]');
       const hasPass = document.querySelector('input[name="upass"]');
-      if (hasUser && hasPass) {
+      if (hasUser && hasPass && findLoginButton()) {
         cb(true);
         return;
       }
@@ -423,11 +427,20 @@
   function showHud(text, state) {
     clearHudTimers();
     try {
+      const mount = document.body || document.documentElement;
+      if (!mount) return;
       let styleEl = document.getElementById('campus-login-hud-style');
       if (!styleEl) {
         styleEl = document.createElement('style');
         styleEl.id = 'campus-login-hud-style';
-        styleEl.textContent = '@keyframes campusHudSpin{from{transform:rotate(0deg)}to{transform:rotate(360deg)}}@keyframes campusHudIn{from{opacity:0;transform:translateX(-50%) translateY(-12px) scale(0.94)}to{opacity:1;transform:translateX(-50%) translateY(0) scale(1)}}';
+        styleEl.textContent =
+          '@keyframes campusHudSpin{from{transform:rotate(0deg)}to{transform:rotate(360deg)}}' +
+          '@keyframes campusHudIn{from{opacity:0;transform:translate3d(-50%,-12px,0) scale(0.94)}to{opacity:1;transform:translate3d(-50%,0,0) scale(1)}}' +
+          '@keyframes campusHudPop{0%{opacity:0;transform:scale(0.7)}65%{opacity:1;transform:scale(1.08)}100%{opacity:1;transform:scale(1)}}' +
+          '@media (prefers-reduced-motion:reduce){' +
+            '#campus-login-hud{animation:none!important;transition:opacity 0.15s ease!important}' +
+            '#campus-login-hud span,#campus-login-hud svg{animation:none!important}' +
+          '}';
         (document.head || document.documentElement).appendChild(styleEl);
       }
       let hud = document.getElementById('campus-login-hud');
@@ -438,8 +451,11 @@
           'position:fixed',
           'top:20px',
           'left:50%',
-          'transform:translateX(-50%)',
+          'transform:translate3d(-50%,0,0)',
           'z-index:2147483647',
+          'box-sizing:border-box',
+          'margin:0',
+          'max-width:calc(100vw - 32px)',
           'background:rgba(15, 23, 42, 0.90)',
           'backdrop-filter:blur(18px) saturate(180%)',
           '-webkit-backdrop-filter:blur(18px) saturate(180%)',
@@ -449,21 +465,29 @@
           'font-family:-apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif',
           'font-size:13px',
           'font-weight:600',
+          'line-height:1.35',
           'letter-spacing:-0.01em',
+          '-webkit-font-smoothing:antialiased',
           'display:flex',
           'align-items:center',
           'gap:10px',
+          'will-change:opacity,transform',
           'animation:campusHudIn 0.32s cubic-bezier(0.16, 1, 0.3, 1)',
           'transition:opacity 0.3s cubic-bezier(0.16, 1, 0.3, 1),transform 0.3s cubic-bezier(0.16, 1, 0.3, 1)',
           'pointer-events:none'
         ].join(';');
-        document.body.appendChild(hud);
+        mount.appendChild(hud);
       } else {
         hud.style.opacity = '1';
-        hud.style.transform = 'translateX(-50%)';
+        hud.style.transform = 'translate3d(-50%,0,0)';
       }
       const isOk = state === 'success';
       const isErr = state === 'error';
+      if (typeof hud.setAttribute === 'function') {
+        hud.setAttribute('role', isErr ? 'alert' : 'status');
+        hud.setAttribute('aria-live', isErr ? 'assertive' : 'polite');
+        hud.setAttribute('aria-atomic', 'true');
+      }
       const accentRgba = isOk
         ? 'rgba(16, 185, 129, 0.45)'
         : (isErr ? 'rgba(239, 68, 68, 0.45)' : 'rgba(59, 130, 246, 0.45)');
@@ -471,17 +495,18 @@
         ? 'rgba(16, 185, 129, 0.25)'
         : (isErr ? 'rgba(239, 68, 68, 0.25)' : 'rgba(59, 130, 246, 0.25)');
       const iconBg = isOk ? '#10b981' : (isErr ? '#ef4444' : '#2563eb');
+      const iconAnim = (isOk || isErr) ? 'animation:campusHudPop 0.28s cubic-bezier(0.16, 1, 0.3, 1);' : '';
       const iconSvg = isOk
-        ? '<svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="#ffffff" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>'
+        ? '<svg aria-hidden="true" viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="#ffffff" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>'
         : (isErr
-          ? '<svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="#ffffff" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>'
-          : '<svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="#ffffff" stroke-width="2.6" stroke-linecap="round" style="animation:campusHudSpin 0.85s linear infinite"><path d="M21 12a9 9 0 1 1-6.219-8.56"/></svg>');
+          ? '<svg aria-hidden="true" viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="#ffffff" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>'
+          : '<svg aria-hidden="true" viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="#ffffff" stroke-width="2.6" stroke-linecap="round" style="animation:campusHudSpin 0.85s linear infinite"><path d="M21 12a9 9 0 1 1-6.219-8.56"/></svg>');
       hud.style.boxShadow = '0 14px 32px -6px rgba(0,0,0,0.45), 0 0 20px -2px ' + glowRgba + ', 0 0 0 1px ' + accentRgba + ', inset 0 1px 0 rgba(255,255,255,0.16)';
       // 只把静态 SVG 图标结构交给 innerHTML，动态文本一律用 textContent 赋值。
       // text 里可能含门户返回的内容（如登录失败原因 r.msg），而门户是明文 HTTP，
       // 同网段可被篡改 —— 若直接拼进 innerHTML，等价于把任意 HTML/JS 注入门户页面
       // （实测 <img src=x onerror=...> 会真的执行）。
-      hud.innerHTML = '<span style="display:inline-flex;align-items:center;justify-content:center;width:20px;height:20px;border-radius:50%;background:' + iconBg + ';box-shadow:0 0 10px ' + glowRgba + ';flex-shrink:0;">' + iconSvg + '</span><span></span>';
+      hud.innerHTML = '<span style="display:inline-flex;align-items:center;justify-content:center;width:20px;height:20px;border-radius:50%;background:' + iconBg + ';box-shadow:0 0 10px ' + glowRgba + ';flex-shrink:0;' + iconAnim + '">' + iconSvg + '</span><span style="color:inherit;margin:0;padding:0;line-height:1.35;"></span>';
       const textEl = hud.lastElementChild;
       if (textEl) textEl.textContent = String(text == null ? '' : text);
       if (isOk || isErr) {
@@ -489,12 +514,12 @@
           hudFadeTimer = null;
           if (!hud) return;
           hud.style.opacity = '0';
-          hud.style.transform = 'translateX(-50%) translateY(-10px) scale(0.95)';
+          hud.style.transform = 'translate3d(-50%,-10px,0) scale(0.96)';
           hudRemoveTimer = setTimeout(function () {
             hudRemoveTimer = null;
             if (hud && hud.parentNode) hud.parentNode.removeChild(hud);
           }, 400);
-        }, 3200);
+        }, isErr ? 4200 : 3200);
       }
     } catch (e) {
       /* 忽略页面环境异常 */
@@ -513,23 +538,26 @@
    * 彻底避免 HTTP 非安全上下文无法使用 Web Locks 的限制，保证认证操作单飞串行。
    */
 
+  const PAGE_ERROR_PATTERNS = [
+    /账号不存在/i,
+    /密码错误/i,
+    /账号或密码错误/i,
+    /被锁定/i,
+    /欠费/i,
+    /停机/i,
+    /本时段禁止使用|禁止上网/i,
+    /系统异常|认证异常/i,
+    /userid error/i,
+    /password error/i,
+    /out of service/i
+  ];
+
   /** 页面上是否已显示明确的认证拒绝或错误文案（避免盲目重试导致账号被锁定） */
   function detectPageError() {
     try {
       const text = (document.body && document.body.innerText) || '';
-      const patterns = [
-        /账号不存在/i,
-        /密码错误/i,
-        /账号或密码错误/i,
-        /已被锁定/i,
-        /账号已欠费/i,
-        /停机/i,
-        /系统异常|认证异常/i,
-        /userid error/i,
-        /password error/i
-      ];
-      for (let i = 0; i < patterns.length; i++) {
-        if (patterns[i].test(text)) {
+      for (let i = 0; i < PAGE_ERROR_PATTERNS.length; i++) {
+        if (PAGE_ERROR_PATTERNS[i].test(text)) {
           return true;
         }
       }
@@ -674,7 +702,27 @@
 
             // 兜底：5.0 秒后仍未上线且无明确错误，再用同源 fetch 尝试一次
             await new Promise(function (resolveFallback) {
-              setTimeout(async function () {
+              let settled = false;
+              let fallbackTimer = null;
+              function finishFallback() {
+                if (settled) return;
+                settled = true;
+                if (fallbackTimer) {
+                  clearTimeout(fallbackTimer);
+                  fallbackTimer = null;
+                }
+                window.removeEventListener('pagehide', onAbortHide);
+                resolveFallback();
+              }
+              function onAbortHide() {
+                hideHud();
+                finishFallback();
+              }
+              window.addEventListener('pagehide', onAbortHide);
+              fallbackTimer = setTimeout(async function () {
+                fallbackTimer = null;
+                window.removeEventListener('pagehide', onAbortHide);
+                if (settled) return;
                 try {
                   if (detectPageError()) {
                     showHud('登录失败：网关返回错误提示', 'error');
@@ -682,6 +730,7 @@
                     return;
                   }
                   const ok = await checkStatus();
+                  if (settled) return;
                   if (ok) {
                     showHud('校园网认证成功！已在线', 'success');
                     report({ ok: true, online: true, message: '登录成功，已确认在线' });
@@ -694,12 +743,14 @@
                   }
                   // 兜底登录前复查「手动注销」标志：用户在等待期间点了注销时不得再把人登回。
                   const fresh = await getSettings();
+                  if (settled) return;
                   if (fresh.paused || !fresh.enabled || !fresh.account || !fresh.password) {
                     hideHud();
                     report({ ok: false, online: false, message: '已手动注销，取消兜底登录' });
                     return;
                   }
                   const r = await directLogin(fresh.account, fresh.password, fresh.isp);
+                  if (settled) return;
                   const displayMsg = r.ok ? '登录成功（兜底请求）' : (
                     !r.msg ? '登录失败：认证被拒绝' : (
                       r.msg.indexOf('登录失败') === 0 || r.msg.indexOf('当前时段') === 0 || r.msg.indexOf('认证失败') === 0
@@ -720,7 +771,7 @@
                 } catch (e) {
                   hideHud();
                 } finally {
-                  resolveFallback();
+                  finishFallback();
                 }
               }, 5000);
             });

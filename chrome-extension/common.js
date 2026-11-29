@@ -74,15 +74,15 @@ const ICONS = {
 
 function getStatusIconSvg(kind, size = 14) {
   if (kind === 'ok') {
-    return `<svg viewBox="0 0 24 24" width="${size}" height="${size}" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="20 6 9 17 4 12"/></svg>`;
+    return `<svg aria-hidden="true" viewBox="0 0 24 24" width="${size}" height="${size}" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="20 6 9 17 4 12"/></svg>`;
   }
   if (kind === 'err') {
-    return `<svg viewBox="0 0 24 24" width="${size}" height="${size}" fill="none" stroke="currentColor" stroke-width="2.5"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>`;
+    return `<svg aria-hidden="true" viewBox="0 0 24 24" width="${size}" height="${size}" fill="none" stroke="currentColor" stroke-width="2.5"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>`;
   }
   if (kind === 'warn') {
-    return `<svg viewBox="0 0 24 24" width="${size}" height="${size}" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linejoin="round"><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>`;
+    return `<svg aria-hidden="true" viewBox="0 0 24 24" width="${size}" height="${size}" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linejoin="round"><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>`;
   }
-  return `<svg viewBox="0 0 24 24" width="${size}" height="${size}" fill="none" stroke="currentColor" stroke-width="2.5"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>`;
+  return `<svg aria-hidden="true" viewBox="0 0 24 24" width="${size}" height="${size}" fill="none" stroke="currentColor" stroke-width="2.5"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>`;
 }
 
 /**
@@ -113,7 +113,7 @@ function fmt(min) {
 function fmtFlow(kb) {
   const n = parseFloat(kb);
   if (!Number.isFinite(n) || n <= 0) return '0 MB';
-  if (n < 1024) return n + ' KB';
+  if (n < 1024) return (Number.isInteger(n) ? n : Number(n.toFixed(1))) + ' KB';
   if (n < 1024 * 1024) return (n / 1024).toFixed(1) + ' MB';
   return (n / (1024 * 1024)).toFixed(2) + ' GB';
 }
@@ -219,7 +219,7 @@ function resolveSessionDuration(res, rawData) {
     const stimeDate = new Date(String(raw.stime).replace(/-/g, '/'));
     const stimeMs = stimeDate.getTime();
     const isStimeValid = Number.isFinite(stimeMs) && !isNaN(stimeMs);
-    const isSameDay = isStimeValid && new Date().toDateString() === stimeDate.toDateString();
+    const isStimeNotFuture = isStimeValid && stimeMs <= now;
     const validSec = parseSec(raw.actt) || parseSec(raw.oltime);
 
     if (validSec) {
@@ -227,18 +227,14 @@ function resolveSessionDuration(res, rawData) {
       const fmtStr = `活跃在线: ${fmtDuration(validSec)}`;
       popupTitle = fmtStr;
       optionsSubtitle = fmtStr;
-    } else if (isSameDay) {
+    } else if (isStimeNotFuture && (now - stimeMs) <= 16 * 3600 * 1000) {
       durationInput = raw.stime;
       popupTitle = '上线时间: ' + raw.stime;
       optionsSubtitle = '上线时间: ' + raw.stime;
-    } else if (isStimeValid && (now - stimeMs) > 16 * 3600 * 1000) {
+    } else if (isStimeValid) {
       durationInput = Date.now();
       popupTitle = '本次在线中';
       optionsSubtitle = '本次在线中';
-    } else if (isStimeValid) {
-      durationInput = raw.stime;
-      popupTitle = '上线时间: ' + raw.stime;
-      optionsSubtitle = '上线时间: ' + raw.stime;
     }
   } else {
     const acttSec = parseSec(raw.actt);
@@ -292,14 +288,15 @@ function createTicker(onTick) {
         return;
       }
 
-      const tick = () => {
+      const tick = (force) => {
         if (!startMs) return;
+        if (!force && typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
         const elapsedSec = Math.max(0, Math.floor((Date.now() - startMs) / 1000));
         onTick(fmtDuration(elapsedSec), elapsedSec);
       };
 
-      tick();
-      timer = setInterval(tick, 1000);
+      tick(true);
+      timer = setInterval(() => tick(false), 1000);
     },
 
     stop() {
@@ -324,7 +321,9 @@ function createSparkline(containerId, maxBars = 8) {
     if (!container) return;
 
     if (Array.isArray(pingInput)) {
-      history = pingInput.slice(-maxBars);
+      history = pingInput
+        .filter((p) => typeof p === 'number' && Number.isFinite(p) && (p >= 0 || p === -1))
+        .slice(-maxBars);
     } else if (typeof pingInput === 'number' && Number.isFinite(pingInput)) {
       if (pingInput >= 0 || pingInput === -1) {
         history.push(pingInput);
@@ -335,8 +334,9 @@ function createSparkline(containerId, maxBars = 8) {
     const bars = container.querySelectorAll('.spark-bar');
     if (!bars.length) return;
 
-    const validPings = history.filter((p) => typeof p === 'number' && p >= 0);
-    const maxPing = Math.max(50, ...validPings, 1);
+    const validPings = history.filter((p) => typeof p === 'number' && Number.isFinite(p) && p >= 0);
+    const peakPing = validPings.length ? Math.max(...validPings) : 0;
+    const maxPing = Math.max(50, peakPing, 1);
     const minPing = validPings.length ? Math.min(...validPings) : 0;
     const avgPing = validPings.length ? Math.round(validPings.reduce((a, b) => a + b, 0) / validPings.length) : 0;
 
@@ -371,7 +371,7 @@ function createSparkline(containerId, maxBars = 8) {
     });
 
     if (validPings.length) {
-      setTooltip(container, `心跳延迟走势 (均值: ${avgPing}ms · 最低: ${minPing}ms · 最高: ${Math.max(...validPings)}ms)`);
+      setTooltip(container, `心跳延迟走势 (均值: ${avgPing}ms · 最低: ${minPing}ms · 最高: ${peakPing}ms)`);
     } else if (history.length) {
       setTooltip(container, '最近心跳: 网络连接超时或不可达');
     } else {
@@ -413,12 +413,12 @@ function createFlowMeter(cfg = {}) {
     const dlBarEl = dlBar();
     const ulBarEl = ulBar();
 
-    if (raw.flow !== undefined) {
+    if (raw.flow !== undefined && raw.flow !== null && raw.flow !== '') {
       const totalFormatted = fmtFlow(raw.flow);
       if (totalEl) totalEl.textContent = totalFormatted;
 
-      const dl = parseFloat(raw.actdf) || 0;
-      const ul = parseFloat(raw.actuf) || 0;
+      const dl = Math.max(0, parseFloat(raw.actdf) || 0);
+      const ul = Math.max(0, parseFloat(raw.actuf) || 0);
       const sum = dl + ul;
 
       if (sum > 0) {
@@ -534,6 +534,7 @@ function createConfirmButton(btnOrId, options = {}) {
       const span = getSpan();
 
       if (!btn.classList.contains('confirming')) {
+        if (timer) clearTimeout(timer);
         btn.classList.add('confirming');
         if (span) span.textContent = confirmLabel;
         const promptFn = options.onPrompt || options.onArmed;
@@ -560,6 +561,8 @@ function createConfirmButton(btnOrId, options = {}) {
  */
 function createCopyTrigger(options = {}) {
   let timer = null;
+  let flashTimer = null;
+  let copying = false;
   const duration = options.duration || 1500;
   const target = options.triggerEl || options.target || options.targetEl || options.el;
   const feedback = options.badgeEl || options.feedbackEl || options.pillEl;
@@ -570,8 +573,9 @@ function createCopyTrigger(options = {}) {
   function trigger(e) {
     if (e && options.stopPropagation) e.stopPropagation();
     const el = $(target);
+    if (el && el.disabled) return;
     const feedbackEl = feedback ? $(feedback) : el;
-    if (feedbackEl && feedbackEl.classList.contains('copied')) return;
+    if (copying || (feedbackEl && feedbackEl.classList.contains('copied'))) return;
 
     const text = typeof getText === 'function' ? getText() : '';
     if (!text) {
@@ -584,16 +588,22 @@ function createCopyTrigger(options = {}) {
       return;
     }
 
+    copying = true;
     // 两参数形式：onRejected 只处理 writeText 本身的失败。若用链式 .catch，
     // 成功回调里任何 DOM/回调异常也会被误当成「复制失败」。
     navigator.clipboard.writeText(text).then(() => {
+      copying = false;
       if (timer) clearTimeout(timer);
       if (feedbackEl) feedbackEl.classList.add('copied');
 
       const flashEl = options.flashEl ? $(options.flashEl) : null;
       if (flashEl) {
+        if (flashTimer) clearTimeout(flashTimer);
         flashEl.classList.add('copied-flash');
-        setTimeout(() => flashEl.classList.remove('copied-flash'), 450);
+        flashTimer = setTimeout(() => {
+          flashTimer = null;
+          flashEl.classList.remove('copied-flash');
+        }, 450);
       }
 
       const iconEl = options.iconEl ? $(options.iconEl) : null;
@@ -622,6 +632,7 @@ function createCopyTrigger(options = {}) {
         timer = null;
       }, duration);
     }, (err) => {
+      copying = false;
       // 降级契约：无论「API 不可用」还是「写入被拒」，onError 的第一个参数
       // 都必须是**原始文本**。消费端（popup）靠它把值显示出来供手动复制；
       // 若这里把 Error 对象传过去，用户看到的会是 "Error: NotAllowedError..."。
@@ -650,8 +661,6 @@ function createCopyTrigger(options = {}) {
  */
 function createConfirmModal(cfg = {}) {
   let activeResolve = null;
-  let lastFocused = null;
-  let focusTimer = null;
 
   const getOverlay = () => $(cfg.overlayId || 'confirmModalOverlay');
   const getTitle = () => $(cfg.titleId || 'confirmModalTitle');
@@ -660,22 +669,23 @@ function createConfirmModal(cfg = {}) {
   const getCancelBtn = () => $(cfg.cancelBtnId || 'btnModalCancel');
 
   /**
-   * 同一 overlay 上的所有实例登记表。
+   * 同一 overlay 上的所有实例登记表及共享状态。
    *
    * DOM 事件只能绑定一次（overlay.dataset.bound 去重），否则会出现重复绑定、
-   * 一次点击触发多次结算。但去重后若只让「第一个实例」持有按钮监听，第二个
-   * 实例的 activeResolve 就永远不会被调用 —— 它的 Promise 永久悬挂（实测确认）。
-   * 工厂函数在语义上允许同一 DOM 创建多个实例，因此这里用一个登记表把
-   * 「结算」广播给该 overlay 上的全部实例：每个实例只结算自己 pending 的那次。
+   * 一次点击触发多次结算。但去重后若只让「第一个实例」持有按钮监听与焦点/定时器状态，
+   * 第二个实例不仅 Promise 会悬挂，而且关闭时焦点归还与 focusTimer 清理也会失配。
+   * 统一由 overlay 级共享状态承载 instances / lastFocused / focusTimer，并向所有实例广播结算。
    */
-  const instancesKey = '__confirmModalInstances';
-  function registryOf(overlay) {
-    if (!overlay[instancesKey]) overlay[instancesKey] = [];
-    return overlay[instancesKey];
+  const stateKey = '__confirmModalState';
+  function stateOf(overlay) {
+    if (!overlay[stateKey]) {
+      overlay[stateKey] = { instances: [], lastFocused: null, focusTimer: null };
+    }
+    return overlay[stateKey];
   }
   /** 结算本 overlay 上所有实例中处于 pending 的那一个（含自身） */
   function settleAll(overlay, result) {
-    registryOf(overlay).forEach((inst) => inst.settle(result));
+    stateOf(overlay).instances.forEach((inst) => inst.settle(result));
   }
 
   /** 结算单个实例（幂等：无 pending 时为空操作） */
@@ -690,18 +700,22 @@ function createConfirmModal(cfg = {}) {
   const self = { settle };
 
   function close(result) {
-    if (focusTimer) {
-      clearTimeout(focusTimer);
-      focusTimer = null;
-    }
     const overlay = getOverlay();
-    if (!overlay || !overlay.classList.contains('open')) return;
+    if (!overlay) return;
+    const st = stateOf(overlay);
+    if (st.focusTimer) {
+      clearTimeout(st.focusTimer);
+      st.focusTimer = null;
+    }
+    if (!overlay.classList.contains('open')) return;
     overlay.classList.remove('open');
     overlay.setAttribute('aria-hidden', 'true');
-    const prevFocus = lastFocused;
-    lastFocused = null;
+    const prevFocus = st.lastFocused;
+    st.lastFocused = null;
     if (prevFocus && typeof prevFocus.focus === 'function') {
-      prevFocus.focus();
+      try {
+        prevFocus.focus();
+      } catch (_) {}
     }
     settleAll(overlay, !!result);
   }
@@ -709,7 +723,8 @@ function createConfirmModal(cfg = {}) {
   function init() {
     const overlay = getOverlay();
     if (!overlay) return;
-    if (registryOf(overlay).indexOf(self) === -1) registryOf(overlay).push(self);
+    const st = stateOf(overlay);
+    if (st.instances.indexOf(self) === -1) st.instances.push(self);
     if (overlay.dataset.bound === 'true') return;
     overlay.dataset.bound = 'true';
 
@@ -739,10 +754,10 @@ function createConfirmModal(cfg = {}) {
         const first = focusables[0];
         const last = focusables[focusables.length - 1];
         const active = document.activeElement;
-        // 焦点不在框内（或落在容器本身）时，Tab 一律拉回第一个元素
-        if (!overlay.contains(active)) {
+        // 焦点不在框内（或落在容器本身）时，Tab 拉回首个元素，Shift+Tab 拉回末尾元素
+        if (active === overlay || !overlay.contains(active)) {
           e.preventDefault();
-          first.focus();
+          (e.shiftKey ? last : first).focus();
           return;
         }
         if (e.shiftKey && active === first) {
@@ -763,13 +778,14 @@ function createConfirmModal(cfg = {}) {
       return Promise.resolve(window.confirm(opts.desc || opts.title || '确定执行此操作吗？'));
     }
 
+    const st = stateOf(overlay);
     // 已有模态框在等待时（快速双击触发第二次 open），先以「取消」结算上一次并保留原始触发焦点，
     // 避免把当前框内的确认/取消按钮误记为关闭后应恢复的目标元素。
     const wasOpen = overlay.classList.contains('open');
     settleAll(overlay, false);
 
     if (!wasOpen) {
-      lastFocused = typeof document !== 'undefined' ? document.activeElement : null;
+      st.lastFocused = typeof document !== 'undefined' ? document.activeElement : null;
     }
     const titleEl = getTitle();
     const descEl = getDesc();
@@ -783,10 +799,12 @@ function createConfirmModal(cfg = {}) {
 
     overlay.classList.add('open');
     overlay.setAttribute('aria-hidden', 'false');
-    if (focusTimer) clearTimeout(focusTimer);
-    focusTimer = setTimeout(() => {
-      focusTimer = null;
-      if (overlay.classList.contains('open') && confirmBtn) confirmBtn.focus();
+    if (st.focusTimer) clearTimeout(st.focusTimer);
+    st.focusTimer = setTimeout(() => {
+      st.focusTimer = null;
+      if (overlay.classList.contains('open') && confirmBtn && typeof confirmBtn.focus === 'function') {
+        confirmBtn.focus();
+      }
     }, 40);
 
     return new Promise((resolve) => {
@@ -837,6 +855,7 @@ function createActivityTimeline(cfg = {}) {
   let cachedLogs = [];
   let lastBadgeText = null;
   let lastRenderedHtml = null;
+  let focusOutTimer = null;
 
   const getDrawer = () => $(cfg.drawerId);
   const getList = () => $(cfg.listId);
@@ -888,6 +907,10 @@ function createActivityTimeline(cfg = {}) {
   }
 
   function toggle(forceState) {
+    if (focusOutTimer) {
+      clearTimeout(focusOutTimer);
+      focusOutTimer = null;
+    }
     const drawer = getDrawer();
     const btn = getToggleBtn();
     if (!drawer) return;
@@ -933,7 +956,9 @@ function createActivityTimeline(cfg = {}) {
     const isMobile = typeof window !== 'undefined' && typeof window.matchMedia === 'function' &&
       window.matchMedia('(max-width: 900px)').matches;
     if (isMobile) return;
-    setTimeout(() => {
+    if (focusOutTimer) clearTimeout(focusOutTimer);
+    focusOutTimer = setTimeout(() => {
+      focusOutTimer = null;
       if (!isOpen) return;
       const drawer = getDrawer();
       const btn = getToggleBtn();
@@ -958,10 +983,13 @@ function createActivityTimeline(cfg = {}) {
     toggle,
     getLogs: () => cachedLogs.slice(),
     destroy() {
+      if (focusOutTimer) {
+        clearTimeout(focusOutTimer);
+        focusOutTimer = null;
+      }
       if (toggleBtn) toggleBtn.removeEventListener('click', onToggleClick);
-      const d = getDrawer();
-      if (d && typeof d.removeEventListener === 'function') {
-        d.removeEventListener('focusout', onDrawerFocusOut);
+      if (drawerOnInit && typeof drawerOnInit.removeEventListener === 'function') {
+        drawerOnInit.removeEventListener('focusout', onDrawerFocusOut);
       }
       if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
         document.removeEventListener('mousedown', onDocMouseDown);
@@ -1015,6 +1043,10 @@ function initAccent(callback) {
         const nextAcc = normalizeAccent(changes.accentColor.newValue);
         if (_accentSelfWriteValue !== null && nextAcc === _accentSelfWriteValue) {
           _accentSelfWriteValue = null;
+          if (_accentSelfWriteTimer) {
+            clearTimeout(_accentSelfWriteTimer);
+            _accentSelfWriteTimer = null;
+          }
           return;
         }
         applyAccent(nextAcc);
@@ -1031,7 +1063,9 @@ function initAccent(callback) {
 // 与 initAccent 保持相同的幂等保护：单一页面内若多次实例化 ThemeManager，
 // onChanged 监听器只注册一次，通过 _themeApplyFn 指针把事件路由给最新实例的 apply。
 let _themeListenerBound = false;
+let _themeMqlBound = false;
 let _themeApplyFn = null;
+let _themeOnSystemChange = null;
 let _themeSelfWriteValue = null;
 let _themeSelfWriteTimer = null;
 function createThemeManager(options = {}) {
@@ -1087,6 +1121,10 @@ function createThemeManager(options = {}) {
         chrome.storage.local.set({ theme: next }, () => {
           if (chrome.runtime && chrome.runtime.lastError) {
             _themeSelfWriteValue = null;
+            if (_themeSelfWriteTimer) {
+              clearTimeout(_themeSelfWriteTimer);
+              _themeSelfWriteTimer = null;
+            }
             finishCycle();
             return;
           }
@@ -1119,8 +1157,13 @@ function createThemeManager(options = {}) {
   }
 
   function init() {
-    // 更新 apply 指针，使全局唯一的 onChanged 监听器始终路由给本实例
+    // 更新 apply 指针，使全局唯一的 onChanged / matchMedia 监听器始终路由给本实例
     _themeApplyFn = apply;
+    _themeOnSystemChange = () => {
+      if (currentPref === 'auto') {
+        apply('auto');
+      }
+    };
     if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local) {
       chrome.storage.local.get({ theme: 'auto' }, (s) => {
         if (chrome.runtime && chrome.runtime.lastError) return;
@@ -1134,6 +1177,10 @@ function createThemeManager(options = {}) {
             const nextTheme = changes.theme.newValue;
             if (_themeSelfWriteValue !== null && nextTheme === _themeSelfWriteValue) {
               _themeSelfWriteValue = null;
+              if (_themeSelfWriteTimer) {
+                clearTimeout(_themeSelfWriteTimer);
+                _themeSelfWriteTimer = null;
+              }
               return;
             }
             if (typeof _themeApplyFn === 'function') _themeApplyFn(nextTheme);
@@ -1142,13 +1189,12 @@ function createThemeManager(options = {}) {
       }
     }
 
-    if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
+    if (typeof window !== 'undefined' && typeof window.matchMedia === 'function' && !_themeMqlBound) {
       const mql = window.matchMedia('(prefers-color-scheme: dark)');
       if (mql && typeof mql.addEventListener === 'function') {
+        _themeMqlBound = true;
         mql.addEventListener('change', () => {
-          if (currentPref === 'auto') {
-            apply('auto');
-          }
+          if (typeof _themeOnSystemChange === 'function') _themeOnSystemChange();
         });
       }
     }
@@ -1200,22 +1246,29 @@ function createToastManager(options = {}) {
     toastEl.classList.add('hide');
 
     let finished = false;
+    let fallbackTimer = null;
     const onEnd = () => {
       if (finished) return;
       finished = true;
+      if (fallbackTimer) {
+        clearTimeout(fallbackTimer);
+        fallbackTimer = null;
+      }
       toastEl.removeEventListener('transitionend', onEnd);
       toastEl.remove();
     };
     toastEl.addEventListener('transitionend', onEnd, { once: true });
-    setTimeout(onEnd, 300);
+    fallbackTimer = setTimeout(onEnd, 300);
   }
 
   function show(text, kind = 'info', duration = 3500) {
     const norm = normalizeStatusMessage(text);
     if (!norm) {
-      if (singleMsgBox) singleMsgBox.className = 'msg-box';
+      if (singleMsgBox) dismiss(singleMsgBox);
       return;
     }
+
+    const safeKind = toastIconKind(kind);
 
     // 单体胶囊模式 (如 Popup)
     if (singleMsgBox && singleTextEl) {
@@ -1223,13 +1276,14 @@ function createToastManager(options = {}) {
         clearTimeout(singleTimer);
         singleTimer = null;
       }
-      singleMsgBox.className = `msg-box show ${kind}`;
+      singleMsgBox.className = `msg-box show ${safeKind}`;
       singleTextEl.textContent = norm;
       if (singleIconEl) {
-        singleIconEl.innerHTML = getStatusIconSvg(toastIconKind(kind), 13);
+        singleIconEl.innerHTML = getStatusIconSvg(safeKind, 13);
       }
-      if (duration && kind !== 'err') {
+      if (duration && safeKind !== 'err') {
         singleTimer = setTimeout(() => {
+          singleTimer = null;
           singleMsgBox.className = 'msg-box';
         }, duration);
       }
@@ -1240,12 +1294,12 @@ function createToastManager(options = {}) {
     if (!container) return;
 
     const toast = document.createElement('div');
-    toast.className = `toast-bar show ${kind}`;
-    toast.setAttribute('role', 'status');
+    toast.className = `toast-bar show ${safeKind}`;
+    toast.setAttribute('role', safeKind === 'err' ? 'alert' : 'status');
 
     const iconSpan = document.createElement('span');
     iconSpan.className = 'toast-icon';
-    iconSpan.innerHTML = getStatusIconSvg(toastIconKind(kind), 16);
+    iconSpan.innerHTML = getStatusIconSvg(safeKind, 16);
 
     const msgSpan = document.createElement('span');
     msgSpan.className = 'toast-msg';
@@ -1377,7 +1431,8 @@ function createNetworkHealthMeter(options = {}) {
     }
 
     let score = 100;
-    const ping = res.pingMs !== undefined ? Number(res.pingMs) : 10;
+    const rawPing = res.pingMs !== undefined && res.pingMs !== null ? Number(res.pingMs) : NaN;
+    const ping = Number.isFinite(rawPing) && rawPing >= 0 ? rawPing : 10;
     if (ping <= 30) {
       score = 100;
     } else if (ping <= 60) {
@@ -1442,7 +1497,11 @@ function generateDiagnosticSnapshot(data = {}) {
     `保活策略: ${data.policyText || '—'}`,
     `近况事件:`,
     ...(logs.length
-      ? logs.map((l) => `  - ${l.time} [${l.from || '巡检'}] ${l.message}${l.count > 1 ? ' ×' + l.count : ''}`)
+      ? logs.map((l) => {
+          const cnt = Number(l.count);
+          const suffix = Number.isFinite(cnt) && cnt > 1 ? ' ×' + Math.floor(cnt) : '';
+          return `  - ${l.time || '—'} [${l.from || '巡检'}] ${normalizeStatusMessage(l.message || '') || '—'}${suffix}`;
+        })
       : ['  - 暂无事件记录'])
   ];
 
@@ -1690,6 +1749,7 @@ function initCustomSelects(root = document) {
 
     trigger.addEventListener('click', (e) => {
       e.stopPropagation();
+      if (trigger.disabled || select.disabled) return;
       if (wrap.classList.contains('open')) {
         closeMenu();
       } else {
@@ -1698,6 +1758,7 @@ function initCustomSelects(root = document) {
     });
 
     trigger.addEventListener('keydown', (e) => {
+      if (trigger.disabled || select.disabled) return;
       if (e.key === 'ArrowDown' || e.key === 'ArrowUp' || e.key === 'Home' || e.key === 'End' || e.key === ' ' || e.key === 'Enter') {
         e.preventDefault();
         if (!wrap.classList.contains('open')) {
@@ -1730,7 +1791,7 @@ function initCustomSelects(root = document) {
       const label = document.querySelector(`label[for="${select.id}"]`);
       if (label) {
         label.addEventListener('click', (e) => {
-          if (wrap.classList.contains('is-hidden')) return;
+          if (wrap.classList.contains('is-hidden') || select.disabled || trigger.disabled) return;
           if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function'
               && window.getComputedStyle(wrap).display === 'none') {
             return;
@@ -1744,8 +1805,8 @@ function initCustomSelects(root = document) {
     }
   });
 
-  if (!root._customSelectGlobalBound && typeof document !== 'undefined') {
-    root._customSelectGlobalBound = true;
+  if (typeof document !== 'undefined' && !document._customSelectGlobalBound) {
+    document._customSelectGlobalBound = true;
     document.addEventListener('click', (e) => {
       if (!e || !e.target || typeof e.target.closest !== 'function' || !e.target.closest('.select-wrap')) {
         closeAllCustomSelects();
@@ -1769,6 +1830,8 @@ function createPrivacyMaskManager(options = {}) {
   let isMasked = false;
   let storageListener = null;
   let clickListener = null;
+  let selfWriteVal = null;
+  let selfWriteTimer = null;
 
   function render() {
     if (toggleBtn) {
@@ -1796,8 +1859,21 @@ function createPrivacyMaskManager(options = {}) {
   function toggle() {
     const nextMasked = !isMasked;
     if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local) {
+      selfWriteVal = nextMasked;
+      if (selfWriteTimer) clearTimeout(selfWriteTimer);
+      selfWriteTimer = setTimeout(() => {
+        selfWriteVal = null;
+        selfWriteTimer = null;
+      }, 300);
       chrome.storage.local.set({ privacyMask: nextMasked }, () => {
-        if (chrome.runtime && chrome.runtime.lastError) return;
+        if (chrome.runtime && chrome.runtime.lastError) {
+          selfWriteVal = null;
+          if (selfWriteTimer) {
+            clearTimeout(selfWriteTimer);
+            selfWriteTimer = null;
+          }
+          return;
+        }
         isMasked = nextMasked;
         render();
         if (typeof options.onNotify === 'function') {
@@ -1820,7 +1896,16 @@ function createPrivacyMaskManager(options = {}) {
       if (chrome.storage.onChanged) {
         storageListener = (changes, area) => {
           if (area === 'local' && changes.privacyMask) {
-            isMasked = !!changes.privacyMask.newValue;
+            const next = !!changes.privacyMask.newValue;
+            if (selfWriteVal !== null && next === selfWriteVal) {
+              selfWriteVal = null;
+              if (selfWriteTimer) {
+                clearTimeout(selfWriteTimer);
+                selfWriteTimer = null;
+              }
+              return;
+            }
+            isMasked = next;
             render();
           }
         };
@@ -1844,6 +1929,11 @@ function createPrivacyMaskManager(options = {}) {
     setMasked,
     render,
     destroy() {
+      if (selfWriteTimer) {
+        clearTimeout(selfWriteTimer);
+        selfWriteTimer = null;
+      }
+      selfWriteVal = null;
       if (storageListener && typeof chrome !== 'undefined' && chrome.storage && chrome.storage.onChanged &&
           typeof chrome.storage.onChanged.removeListener === 'function') {
         chrome.storage.onChanged.removeListener(storageListener);
@@ -1871,7 +1961,8 @@ function createAccentPicker(options = {}) {
   }, options.names);
 
   function sync(current) {
-    const dots = document.querySelectorAll(dotSelector);
+    const scope = (bar && typeof bar.querySelectorAll === 'function') ? bar : document;
+    const dots = scope.querySelectorAll(dotSelector);
     dots.forEach((dot) => {
       const active = dot.dataset.accent === current;
       dot.classList.toggle('active', active);
@@ -1885,10 +1976,17 @@ function createAccentPicker(options = {}) {
     if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local) {
       _accentSelfWriteValue = normalized;
       if (_accentSelfWriteTimer) clearTimeout(_accentSelfWriteTimer);
-      _accentSelfWriteTimer = setTimeout(() => { _accentSelfWriteValue = null; }, 300);
+      _accentSelfWriteTimer = setTimeout(() => {
+        _accentSelfWriteValue = null;
+        _accentSelfWriteTimer = null;
+      }, 300);
       chrome.storage.local.set({ accentColor: normalized }, () => {
         if (chrome.runtime && chrome.runtime.lastError) {
           _accentSelfWriteValue = null;
+          if (_accentSelfWriteTimer) {
+            clearTimeout(_accentSelfWriteTimer);
+            _accentSelfWriteTimer = null;
+          }
           return;
         }
         applyAccent(normalized);
@@ -2269,6 +2367,9 @@ function initHoverTooltips() {
   });
 
   document.addEventListener('scroll', hideTip, true);
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden') hideTip();
+  });
 
   if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
     window.addEventListener('blur', hideTip);

@@ -342,7 +342,7 @@ async function fetchText(url) {
     });
     const buf = await resp.arrayBuffer();
     const ct = String(resp.headers && resp.headers.get ? (resp.headers.get('content-type') || '') : '');
-    const m = /charset\s*=\s*"?([\w-]+)"?/i.exec(ct);
+    const m = /charset\s*=\s*["']?([\w-]+)["']?/i.exec(ct);
     // 解码细节见 decodePortalBytes：不能只信声明的 charset（GBK 几乎不会解码失败，
     // 错标时会静默产出乱码）；先用「是否为合法 UTF-8」做结构化判定。
     return decodePortalBytes(new Uint8Array(buf), m ? m[1] : '');
@@ -360,6 +360,7 @@ async function getSettings() {
     stored = {};
   }
   if (!stored || typeof stored !== 'object') stored = {};
+  const parsedOnlineSince = stored.onlineSince != null ? Number(stored.onlineSince) : NaN;
   const s = {
     account: typeof stored.account === 'string' && stored.account ? stored.account : DEFAULT_SETTINGS.account,
     password: typeof stored.password === 'string' && stored.password ? stored.password : DEFAULT_SETTINGS.password,
@@ -385,7 +386,7 @@ async function getSettings() {
     // 上次的连接状态，便于 SW 重启后退避不归零
     connState: CONN_STATES.indexOf(stored.connState) !== -1 ? stored.connState : 'unknown',
     initialized: !!stored.initialized,
-    onlineSince: stored.onlineSince ? Number(stored.onlineSince) : null,
+    onlineSince: Number.isFinite(parsedOnlineSince) && parsedOnlineSince > 0 ? parsedOnlineSince : null,
     pingHistory: Array.isArray(stored.pingHistory) ? stored.pingHistory : [],
     // 只保留对象条目：storage 可能被手改 / 旧版本残留 / 其他扩展写入 null 等垃圾元素。
     // 这里不过滤的话，垃圾会被原样写回磁盘，且 UI 消费端（时间线 / 诊断报告）
@@ -1058,6 +1059,7 @@ async function updateConnState(st) {
   // 那么一旦进入 unparseable，后续每次 +1 都只留在内存里；
   // SW 被回收后 streak 回退到旧值，退避会重新从低档开始 —— 强制门户下又变回每秒空转。
   if (before !== connState || unreachableStreak !== lastPersistedStreak || patchOnlineSince) {
+    if (patchOnlineSince) authStateEpoch += 1;
     lastPersistedStreak = unreachableStreak;
     const patch = { connState: connState, unreachableStreak: unreachableStreak };
     if (patchOnlineSince) patch.onlineSince = onlineSince;
@@ -1200,24 +1202,46 @@ async function autoLogin(trigger, manual) {
     await applyCadence();
     let r = await doLogin(settings);
 
-    // 4.5) 登录在途期间用户点了「注销」-> 用户意图优先，补发一次注销。
+    // 4.5) 登录在途期间用户点了「注销」-> 用户意图优先，补发一次注销；
+    //      或者用户保存了新账号/密码/运营商 -> 不得拿旧凭据的失败结果置回 authError。
     //   能走到这里说明本次进入时并未处于暂停态（否则第 3 步已早退），
     //   所以此刻 manualLogout 为真，必然是这段时间里用户按了注销。
     //   若不处理：本次登录会把用户刚注销掉的会话重新认证回来，
     //   界面显示「已手动注销·已暂停」，而门户实际 online=true —— 用户以为断网了，
     //   其实还在计费上网，且插件自认为暂停、不会再纠正。
-    if ((await getSettings()).manualLogout) {
+    const afterLoginSettings = await getSettings();
+    if (afterLoginSettings.manualLogout) {
       console.log(tag + '登录期间用户已注销，补发注销以尊重用户意图');
       // runLogoutOnce() 内部每条返回路径均已调用 saveResult(res, '手动注销')，
       // 此处不重复写盘，避免同一注销事件产生双写与时间轴 ×2 虚增计数。
       return await runLogoutOnce();
     }
+    if (!r.ok && (
+      afterLoginSettings.account !== settings.account ||
+      afterLoginSettings.password !== settings.password ||
+      afterLoginSettings.isp !== settings.isp
+    )) {
+      const skippedRes = ok('登录配置已更新，已忽略旧凭据失败结果，等待下一轮巡检', false);
+      skippedRes.skipped = true;
+      console.log(tag + '登录期间检测到配置已变更，忽略旧凭据失败结果且不置 authError');
+      await saveResult(skippedRes, trigger);
+      await applyCadence();
+      return skippedRes;
+    }
 
     // 5) 登录后二次验证（四态：确认在线 / 返回非认证数据 / 确认未在线 / 不可达待确认）
     if (r.ok) {
       const st2 = await checkStatus();
+      // 二次验证（最长 8 秒）期间用户可能点击了「注销」：若不复查 manualLogout，
+      // doLogout 超时返回后本轮登录仍会写回 onlineSince 与「登录成功」，且不置
+      // logoutResidualOnline，下一轮巡检会误判为自行重登而静默解除注销暂停。
+      if ((await getSettings()).manualLogout) {
+        console.log(tag + '登录二次验证期间用户已注销，补发注销以尊重用户意图');
+        return await runLogoutOnce();
+      }
       await updateConnState(st2);
       if (st2.reachable && st2.online) {
+        authStateEpoch += 1;
         r = ok('登录成功，已确认在线', true);
       } else if (st2.reachable && st2.unparseable) {
         r = ok('登录请求已提交，复查返回非认证数据，待下一轮巡检确认', false);
@@ -1371,10 +1395,13 @@ function setupInstantTriggers() {
    * @param {function(): boolean} [pre] 额外前置条件（同步判定），返回 false 则放弃
    */
   function trigger(label, pre) {
+    // 同步快速过滤：非白名单错误（如 net::ERR_ABORTED）与节流窗口内事件
+    // 直接早退，避免高频导航事件反复穿透到 chrome.storage.local.get IPC。
+    if (pre && !pre()) return;
+    if (isThrottled() || instantInFlight) return;
     try {
       chrome.storage.local.get({ instantTrigger: true }, (s) => {
         if (chrome.runtime.lastError || !s || s.instantTrigger === false) return;
-        if (pre && !pre()) return;
         if (isThrottled() || instantInFlight) return;
         instantInFlight = true;
         // 提交即占用窗口：挡住同一批洪水事件，避免它们在 await 期间并发涌入
@@ -1480,7 +1507,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     const reqEpoch = authStateEpoch;
     hydrateState()
       .then(() => Promise.all([checkStatus(), getSettings()]))
-      .then(async ([st, s]) => {
+      .then(async ([st, initialSettings]) => {
+        // 探测期间若发生过认证状态切换（登录/注销/重置），重读设置以避免返回陈旧 manualLogout
+        const s = reqEpoch !== authStateEpoch ? await getSettings() : initialSettings;
         let curOnlineSince = onlineSince || s.onlineSince || null;
         if (reqEpoch !== authStateEpoch || s.manualLogout) {
           if (!st.online || s.manualLogout) curOnlineSince = null;

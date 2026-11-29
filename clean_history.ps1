@@ -99,10 +99,19 @@ if ($dirty) {
 # 1. 检测 git-filter-repo 工具（可执行文件优先，其次 python 模块）
 #    这里只记录调用形态，不立即退出：错误凭据的前置拦截应先于工具检查执行，
 #    否则 E2E 在「未安装工具」环境会把工具缺失误判成「密码未命中历史」。
+#    用与 Invoke-FilterRepo 相同的调用方式预检 --version，避免损坏的垫片或假命中。
 $filterRepoMode = $null
 if (Get-Command "git-filter-repo" -ErrorAction SilentlyContinue) {
-    $filterRepoMode = 'exe'
-} else {
+    try {
+        & git filter-repo --version *> $null
+        if ($LASTEXITCODE -eq 0) {
+            $filterRepoMode = 'exe'
+        }
+    } catch {
+        $filterRepoMode = $null
+    }
+}
+if (-not $filterRepoMode -and (Get-Command "python" -ErrorAction SilentlyContinue)) {
     try {
         & python -m git_filter_repo --version *> $null
         if ($LASTEXITCODE -eq 0) {
@@ -181,12 +190,18 @@ if ($originBefore) { $originalOriginUrl = ($originBefore | Select-Object -First 
 
 # 4. 动态生成临时脱敏规则文件并执行重写
 Write-Host "  [2/5] 开始重写 Git 历史对象（脱敏账号密码并移除历史 config.json）..." -ForegroundColor Green
-$rules = [System.Collections.Generic.List[string]]::new()
+# 按字面量长度降序排列规则：校园网默认密码常为学号/手机号后 6 位，若短密码排在长账号前面，
+# filter-repo 会先把账号尾部替换掉，导致整段账号规则失配并残留账号前缀。
+$ruleEntries = @()
 if (-not [string]::IsNullOrWhiteSpace($Password)) {
-    $rules.Add("literal:${Password}==>REDACTED_CAMPUS_PASSWORD")
+    $ruleEntries += [pscustomobject]@{ Len = $Password.Length; Line = "literal:${Password}==>REDACTED_CAMPUS_PASSWORD" }
 }
 if (-not [string]::IsNullOrWhiteSpace($Account)) {
-    $rules.Add("literal:${Account}==>REDACTED_CAMPUS_ACCOUNT")
+    $ruleEntries += [pscustomobject]@{ Len = $Account.Length; Line = "literal:${Account}==>REDACTED_CAMPUS_ACCOUNT" }
+}
+$rules = [System.Collections.Generic.List[string]]::new()
+foreach ($entry in ($ruleEntries | Sort-Object -Property Len -Descending)) {
+    $rules.Add($entry.Line)
 }
 
 $rulesFile = Join-Path $env:TEMP ("campus_filter_rules_" + [System.Guid]::NewGuid().ToString("N") + ".txt")
@@ -285,12 +300,16 @@ if (-not $originalOriginUrl) {
 
 # 7. 远程推送
 if ($ForcePush) {
-    Write-Host "  正在推送分支与标签..." -ForegroundColor Yellow
-    Invoke-Git @('push', 'origin', '--force', '--all')
-    Invoke-Git @('push', 'origin', '--force', '--tags')
-    Write-Host "  [完成] 本地全部分支/标签已强制推送覆盖。" -ForegroundColor Green
-    Write-Host "  [注意] 只覆盖了本地存在的分支/标签；若远端存在本地没有的旧分支或旧标签，" -ForegroundColor Yellow
-    Write-Host "         它们仍指向旧提交，需手动删除（git push origin --delete <分支/标签>）或改用 --mirror。" -ForegroundColor Yellow
+    if (-not $originalOriginUrl) {
+        Write-Host "  [警告] 指定了 -ForcePush，但未检测到原始 origin，已跳过远程推送；请先手动配置 origin 再推送。" -ForegroundColor Yellow
+    } else {
+        Write-Host "  正在推送分支与标签..." -ForegroundColor Yellow
+        Invoke-Git @('push', 'origin', '--force', '--all')
+        Invoke-Git @('push', 'origin', '--force', '--tags')
+        Write-Host "  [完成] 本地全部分支/标签已强制推送覆盖。" -ForegroundColor Green
+        Write-Host "  [注意] 只覆盖了本地存在的分支/标签；若远端存在本地没有的旧分支或旧标签，" -ForegroundColor Yellow
+        Write-Host "         它们仍指向旧提交，需手动删除（git push origin --delete <分支/标签>）或改用 --mirror。" -ForegroundColor Yellow
+    }
 } else {
     Write-Host ""
     Write-Host "  本地历史已完成清洗并通过全量自检！请执行以下命令完成强制推送:" -ForegroundColor Cyan
