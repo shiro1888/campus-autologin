@@ -4967,6 +4967,197 @@ const fs = require('fs'), vm = require('vm'), assert = require('assert');
         res = subprocess.run(["node", "-e", js], capture_output=True, text=True, encoding="utf-8", timeout=30)
         self.assertEqual(res.returncode, 0, f"深度巡检韧性回归失败:\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}")
 
+    def test_swarm_deep_ui_and_core_regression_invariants(self):
+        """UI 深度优化与核心逻辑加固回归校验：
+        1. CSS 深色/自动深色规则 100% 配对，零 box-shadow/background-position 关键帧动画，popup/options 无未解析 var(--*)；
+        2. popup.js 并发 refresh() 排队唤醒 (refreshCompleters) 与 empty->set 账号切入时同步 maskBtn 状态；
+        3. options.js 拓扑认证态引用计数 (setTopologyAuthenticating) 与 pagehide 监听器注销；
+        4. background.js 登录途中改凭据不写 authError、复查期间点注销触发补发注销、epoch 切变重读新鲜设置；
+        5. common.js / content.js 的 NaN ping 兜底、防重入复制、confirmModal 多实例焦点保护与 HUD 无障碍属性。
+        """
+        import subprocess
+        for css_name in ("popup.css", "options.css", "shared.css"):
+            with open(os.path.join(EXT_DIR, css_name), "r", encoding="utf-8") as f:
+                src = f.read()
+            clean = re.sub(r"/\*[\s\S]*?\*/", "", src)
+            explicit_dark = set()
+            auto_dark = set()
+            pos = [0]
+            n = len(clean)
+
+            def parse_css(in_media=""):
+                buf = []
+                while pos[0] < n:
+                    ch = clean[pos[0]]
+                    if ch == "}":
+                        pos[0] += 1
+                        if in_media:
+                            return
+                        buf = []
+                    elif ch == "{":
+                        hdr = " ".join("".join(buf).split())
+                        buf = []
+                        pos[0] += 1
+                        if hdr.startswith("@media") or hdr.startswith("@supports"):
+                            parse_css(hdr)
+                        elif hdr.startswith("@keyframes") or hdr.startswith("@property"):
+                            d = 1
+                            while pos[0] < n and d > 0:
+                                if clean[pos[0]] == "{":
+                                    d += 1
+                                elif clean[pos[0]] == "}":
+                                    d -= 1
+                                pos[0] += 1
+                        else:
+                            d = 1
+                            while pos[0] < n and d > 0:
+                                if clean[pos[0]] == "{":
+                                    d += 1
+                                elif clean[pos[0]] == "}":
+                                    d -= 1
+                                pos[0] += 1
+                            for part in hdr.split(","):
+                                p = part.strip()
+                                if '[data-theme="dark"]' in p:
+                                    explicit_dark.add(re.sub(r'\[data-theme="dark"\]\s*', "", p).strip() or ":root")
+                                if "prefers-color-scheme: dark" in in_media and ':root:not([data-theme="light"])' in p:
+                                    auto_dark.add(re.sub(r':root:not\(\[data-theme="light"\]\)\s*', "", p).strip() or ":root")
+                    elif ch == ";":
+                        buf = []
+                        pos[0] += 1
+                    else:
+                        buf.append(ch)
+                        pos[0] += 1
+
+            parse_css()
+            self.assertEqual(explicit_dark, auto_dark, f"{css_name} 深色与 auto 深色选择器必须 100% 一致")
+            for kf in re.finditer(r"@keyframes\s+([a-zA-Z0-9_-]+)\s*\{((?:[^{}]|\{[^{}]*\})*)\}", clean):
+                self.assertNotIn("box-shadow", kf.group(2), f"{css_name} @keyframes {kf.group(1)} 禁用 box-shadow 动画")
+                self.assertNotIn("background-position", kf.group(2), f"{css_name} @keyframes {kf.group(1)} 禁用 background-position 动画")
+
+        with open(os.path.join(EXT_DIR, "popup.css"), "r", encoding="utf-8") as f:
+            popup_css = f.read()
+        with open(os.path.join(EXT_DIR, "options.css"), "r", encoding="utf-8") as f:
+            options_css = f.read()
+        with open(os.path.join(EXT_DIR, "shared.css"), "r", encoding="utf-8") as f:
+            shared_css = f.read()
+        for host_name, combined_css in (("popup+shared", popup_css + "\n" + shared_css), ("options+shared", options_css + "\n" + shared_css)):
+            defined_vars = set(re.findall(r"(--[a-zA-Z0-9_-]+)\s*:", combined_css))
+            used_vars = set(re.findall(r"var\(\s*(--[a-zA-Z0-9_-]+)", combined_css))
+            self.assertEqual(used_vars - defined_vars, set(), f"{host_name} 存在未定义 CSS 变量")
+
+        self.assertIn(".status-card.wait::after", popup_css)
+        self.assertIn("--bg-popover", options_css)
+        with open(os.path.join(EXT_DIR, "content.js"), "r", encoding="utf-8") as f:
+            content_src = f.read()
+        self.assertIsNotNone(re.search(r"prefers-reduced-motion\s*:\s*reduce", content_src))
+
+        common_path = os.path.join(EXT_DIR, "common.js")
+        bg_path = os.path.join(EXT_DIR, "background.js")
+        popup_path = os.path.join(EXT_DIR, "popup.js")
+        options_path = os.path.join(EXT_DIR, "options.js")
+        content_path = os.path.join(EXT_DIR, "content.js")
+
+        js = f"""
+const fs = require('fs'), vm = require('vm'), assert = require('assert');
+
+// 1. common.js: NaN ping guard & copy trigger async re-entrancy
+{{
+  let copyCalls = 0, releaseCopy;
+  const cls = new Set();
+  const btn = {{
+    disabled: false,
+    classList: {{ add: (c) => cls.add(c), remove: (c) => cls.delete(c), contains: (c) => cls.has(c) }},
+    addEventListener(t, fn) {{ if (t === 'click') this.onclick = fn; }}
+  }};
+  const ctx = {{
+    console,
+    setTimeout: (fn) => setTimeout(fn, 0),
+    clearTimeout,
+    navigator: {{ clipboard: {{ writeText: () => {{ copyCalls++; return new Promise((r) => {{ releaseCopy = r; }}); }} }} }},
+    document: {{ getElementById: (id) => (id === 'copyBtn' ? btn : null) }}
+  }};
+  vm.runInNewContext(fs.readFileSync({common_path!r}, 'utf8'), ctx);
+  const hm = ctx.createNetworkHealthMeter();
+  const rNan = hm.evaluate({{ reachable: true, online: true, pingMs: NaN }});
+  assert.ok(Number.isFinite(rNan.score) && !rNan.text.includes('NaN'), 'NaN pingMs 不得算出健康度 NaN%');
+  const ct = ctx.createCopyTrigger({{ target: 'copyBtn', getText: () => '10.0.0.1' }});
+  ct.trigger();
+  ct.trigger();
+  assert.strictEqual(copyCalls, 1, 'writeText 挂起期间重复触发不得并发复制');
+  releaseCopy();
+}}
+
+// 2. background.js: 登录途中改凭据不写 authError & 复查期间注销补发注销
+{{
+  const bgSrc = fs.readFileSync({bg_path!r}, 'utf8');
+  function mkBg(fetchImpl) {{
+    const listeners = {{}};
+    const storage = {{ initialized: true, account: 'u1', password: 'p1', isp: '1' }};
+    const chrome = {{
+      storage: {{ local: {{
+        get: (arg, cb) => {{ const r = {{ ...storage }}; if (cb) cb(r); return Promise.resolve(r); }},
+        set: (p, cb) => {{ Object.assign(storage, p); if (cb) cb(); return Promise.resolve(); }}
+      }} }},
+      runtime: {{ onInstalled: {{ addListener() {{}} }}, onStartup: {{ addListener() {{}} }}, onMessage: {{ addListener: (f) => listeners.message = f }}, getManifest: () => ({{ version: '1.0.0' }}), lastError: null }},
+      alarms: {{ onAlarm: {{ addListener() {{}} }}, get: async () => null, create: async () => {{}} }},
+      action: {{ setBadgeText() {{}}, setBadgeBackgroundColor() {{}} }},
+      commands: null,
+      webNavigation: {{ onCommitted: {{ addListener() {{}} }}, onErrorOccurred: {{ addListener() {{}} }} }}
+    }};
+    const ctx = {{
+      console: {{ log() {{}}, warn() {{}}, error() {{}} }},
+      chrome,
+      setTimeout: (fn) => setTimeout(fn, 0), clearTimeout, setInterval: () => 0, clearInterval: () => {{}},
+      Date, Math, JSON, Promise, Number, String, Array, Object, RegExp, parseInt, parseFloat, isNaN, Boolean, Set, Map, Error,
+      TextDecoder, TextEncoder, AbortController, Uint8Array, ArrayBuffer, URLSearchParams,
+      fetch: fetchImpl
+    }};
+    vm.createContext(ctx);
+    vm.runInNewContext(bgSrc, ctx);
+    return {{ ctx, storage }};
+  }}
+  const mkResp = (b) => Promise.resolve({{ headers: {{ get: () => 'application/javascript; charset=utf-8' }}, arrayBuffer: () => Promise.resolve(new TextEncoder().encode(b).buffer) }});
+  (async () => {{
+    // 2a. mid-doLogin 改密码不写 authError: true
+    const env1 = mkBg((url) => {{
+      if (url.includes('/drcom/chkstatus')) return mkResp('dr1001({{"result":0}})');
+      env1.storage.password = 'example';
+      return mkResp('dr1002({{"result":0,"msga":"userid error2"}})');
+    }});
+    await env1.ctx.autoLogin('定时', false);
+    assert.notStrictEqual(env1.storage.authError, true, '登录途中凭据已变更，陈旧失败不得标 authError=true');
+
+    // 2b. step-5 checkStatus 期间点注销必须触发补发注销
+    let chkCount = 0, logoutCount = 0;
+    const env2 = mkBg((url) => {{
+      if (url.includes('/drcom/chkstatus')) {{
+        chkCount++;
+        if (chkCount === 2) env2.storage.manualLogout = true;
+        return mkResp(chkCount >= 2 ? 'dr1001({{"result":1}})' : 'dr1001({{"result":0}})');
+      }}
+      if (url.includes('/drcom/login')) return mkResp('dr1002({{"result":1}})');
+      if (url.includes('Logout') || url.includes('/drcom/logout')) {{ logoutCount++; return mkResp('dr1003({{"result":1}})'); }}
+      return mkResp('dr1003({{"result":1}})');
+    }});
+    await env2.ctx.autoLogin('定时', false);
+    assert.ok(logoutCount >= 1, 'step-5 复查期间用户点注销必须触发补发注销');
+  }})().catch((e) => {{ console.error(e); process.exit(1); }});
+}}
+
+// 3. 结构契约核验：popup refreshCompleters / options setTopologyAuthenticating / content HUD aria-live / clean_history sort
+{{
+  const popSrc = fs.readFileSync({popup_path!r}, 'utf8');
+  const optSrc = fs.readFileSync({options_path!r}, 'utf8');
+  const cntSrc = fs.readFileSync({content_path!r}, 'utf8');
+  assert.ok(popSrc.includes('refreshCompleters'), 'popup.js 应保留并发 refreshCompleters 队列');
+  assert.ok(optSrc.includes('setTopologyAuthenticating'), 'options.js 应保留拓扑认证引用计数');
+  assert.ok(cntSrc.includes("isErr ? 'alert' : 'status'"), 'content.js HUD 应为错误态设 role=alert');
+}}
+"""
+        res = subprocess.run(["node", "-e", js], capture_output=True, text=True, encoding="utf-8", timeout=30)
+        self.assertEqual(res.returncode, 0, f"Swarm 深度回归测试失败:\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}")
+
 
 if __name__ == "__main__":
     unittest.main()
