@@ -23,6 +23,7 @@ const popupFlowMeter = createFlowMeter({
 
 let lastPopupOnlineState = null;
 let statusRippleRaf = 0;
+let hasInitialRender = false;
 
 /** 触发 Popup Hero 状态卡网络认证成功的形态扩散波纹（双 rAF 零同步回流重播） */
 function triggerStatusRipple() {
@@ -50,27 +51,38 @@ function triggerStatusRipple() {
 }
 
 /** 设置状态卡片 UI */
-function setStatus(title, desc, cls) {
+function setStatus(title, desc, cls, pillText) {
   const card = $('statusCard');
-  card.className = 'card status-card ' + (cls ? cls : '');
+  if (card) {
+    const nextCardCls = cls ? `card status-card ${cls}` : 'card status-card';
+    if (card.className !== nextCardCls) card.className = nextCardCls;
+  }
 
   const av = $('avatarBeacon');
   if (av) {
-    av.className = 'avatar-beacon ' + (cls === 'on' ? 'on' : (cls === 'wait' ? 'wait' : 'off'));
+    const nextAvCls = cls === 'on'
+      ? 'avatar-beacon on'
+      : (cls === 'wait' ? 'avatar-beacon wait' : (cls === 'off' ? 'avatar-beacon off' : 'avatar-beacon'));
+    if (av.className !== nextAvCls) av.className = nextAvCls;
   }
 
   const statePill = $('statusStatePill');
   if (statePill) {
-    statePill.textContent = cls === 'on' ? '已认证 ✓' : (cls === 'wait' ? '待认证' : '离线');
+    const resolvedPill = pillText || (cls === 'on'
+      ? '已认证 ✓'
+      : (cls === 'wait' ? '待认证' : (cls === 'off' ? '离线' : '检测中')));
+    if (statePill.textContent !== resolvedPill) statePill.textContent = resolvedPill;
   }
 
   const titleEl = $('statusTitle');
   const descEl = $('statusDesc');
 
-  if (titleEl) titleEl.textContent = title;
+  if (titleEl && titleEl.textContent !== title) titleEl.textContent = title;
   if (descEl) {
-    descEl.textContent = desc || '';
-    descEl.style.display = desc ? 'block' : 'none';
+    const cleanDesc = desc || '';
+    if (descEl.textContent !== cleanDesc) descEl.textContent = cleanDesc;
+    descEl.style.display = cleanDesc ? 'block' : 'none';
+    setTooltip(descEl, cleanDesc.length > 24 ? cleanDesc : '');
   }
 }
 
@@ -81,8 +93,10 @@ const popupToast = createToastManager({
   iconId: 'msgIcon'
 });
 let refreshSeq = 0;
+let refreshCompleters = [];
 let spinTimer = null;
 let deferredRefreshTimer = null;
+let ispFocusOutTimer = null;
 let userToastExpiresAt = 0;
 let lastStoredMsgKey = '';
 let dismissedStoredMsgKey = '';
@@ -96,6 +110,17 @@ const setMsg = (text, kind, autoDismissMs = 3200, isStoredReplay = false) => {
   }
   popupToast.show(text, kind, autoDismissMs);
 };
+
+function dismissMsgBox() {
+  const box = $('msgBox');
+  if (!box || !box.classList.contains('show')) return false;
+  if (lastStoredMsgKey) {
+    dismissedStoredMsgKey = lastStoredMsgKey;
+  }
+  userToastExpiresAt = 0;
+  popupToast.dismiss(box);
+  return true;
+}
 
 let currentIp = '';
 let currentAccount = '';
@@ -123,28 +148,22 @@ function updateAccountDisplay() {
     if (maskBtn) {
       maskBtn.classList.remove('active');
       maskBtn.disabled = true;
+      maskBtn.setAttribute('aria-pressed', 'false');
       setTooltip(maskBtn, '未设置账号，无需防窥');
-      maskBtn.style.opacity = '0.35';
-      maskBtn.style.pointerEvents = 'none';
     }
     if (copyBtn) {
       copyBtn.disabled = true;
       setTooltip(copyBtn, '未设置账号，无法复制');
-      copyBtn.style.opacity = '0.35';
-      copyBtn.style.pointerEvents = 'none';
     }
     return;
   }
 
   if (maskBtn) {
     maskBtn.disabled = false;
-    maskBtn.style.opacity = '';
-    maskBtn.style.pointerEvents = '';
   }
   if (copyBtn) {
     copyBtn.disabled = false;
-    copyBtn.style.opacity = '';
-    copyBtn.style.pointerEvents = '';
+    setTooltip(copyBtn, '点击复制账号');
   }
   accEl.classList.remove('unset');
 
@@ -165,7 +184,14 @@ function updateAccountDisplay() {
 
 function setLocalIp(ip) {
   currentIp = ip || '';
-  $('localIp').textContent = currentIp || '未连接';
+  const ipEl = $('localIp');
+  if (ipEl) ipEl.textContent = currentIp || '未连接';
+  const chip = $('ipChip');
+  if (chip) {
+    chip.classList.toggle('is-empty', !currentIp);
+    setTooltip(chip, currentIp ? `点击复制本机 IP (${currentIp})` : '当前未获取到本机 IP');
+    chip.setAttribute('aria-label', currentIp ? `本机 IP ${currentIp}，点击复制` : '本机 IP 未连接');
+  }
 }
 
 /** 同步运营商徽章与内嵌直选面板高亮状态 */
@@ -186,9 +212,32 @@ function syncIspDisplay(ispCode) {
   }
 }
 
+/** 一次性初始化版本徽章 */
+function initVersionBadge() {
+  const verEl = $('ver');
+  if (!verEl) return;
+  try {
+    const ver = chrome.runtime?.getManifest?.()?.version;
+    verEl.textContent = 'v' + (ver || '1.0.0');
+  } catch (e) {
+    if (!verEl.textContent) verEl.textContent = 'v1.0.0';
+  }
+}
+
+/** 排空并通知所有等待本次刷新结果的回调（防止并发 refresh 覆盖导致按钮卡死） */
+function flushRefreshCompleters(res) {
+  if (!refreshCompleters.length) return;
+  const list = refreshCompleters;
+  refreshCompleters = [];
+  list.forEach((fn) => fn(res));
+}
+
 /** 刷新面板状态 */
 function refresh(onComplete, opts = {}) {
   const showStoredToast = opts.showStoredToast !== false;
+  if (typeof onComplete === 'function') {
+    refreshCompleters.push(onComplete);
+  }
   const reqId = ++refreshSeq;
   const refreshBtn = $('btnRefresh');
   const spinStart = Date.now();
@@ -196,7 +245,10 @@ function refresh(onComplete, opts = {}) {
     clearTimeout(spinTimer);
     spinTimer = null;
   }
-  if (refreshBtn) refreshBtn.classList.add('spinning');
+  if (refreshBtn) {
+    refreshBtn.classList.add('spinning');
+    refreshBtn.setAttribute('aria-busy', 'true');
+  }
 
   const stopSpin = () => {
     if (!refreshBtn) return;
@@ -206,18 +258,9 @@ function refresh(onComplete, opts = {}) {
     spinTimer = setTimeout(() => {
       spinTimer = null;
       refreshBtn.classList.remove('spinning');
+      refreshBtn.removeAttribute('aria-busy');
     }, remaining);
   };
-
-  const verEl = $('ver');
-  if (verEl) {
-    try {
-      const ver = chrome.runtime?.getManifest?.()?.version;
-      verEl.textContent = 'v' + (ver || '1.0.0');
-    } catch (e) {
-      if (!verEl.textContent) verEl.textContent = 'v1.0.0';
-    }
-  }
 
   let paused = false;
 
@@ -276,7 +319,7 @@ function refresh(onComplete, opts = {}) {
       }
       $('btnLogout').disabled = true;
       logoutConfirmCtrl.reset();
-      if (typeof onComplete === 'function') onComplete(null);
+      flushRefreshCompleters(null);
       return;
     }
 
@@ -300,9 +343,12 @@ function refresh(onComplete, opts = {}) {
     if (!res.reachable) {
       lastPopupOnlineState = false;
       durationTicker.stop();
-      setStatus('网络连接失败', paused
-        ? '未连上校园网；自动登录当前处于暂停状态'
-        : '未能连接到校园网，请检查 Wi-Fi 或插好网线', 'off');
+      setStatus(
+        '网络连接失败',
+        paused ? '未连上校园网；自动登录当前处于暂停状态' : '未能连接到校园网，请检查 Wi-Fi 或插好网线',
+        'off',
+        paused ? '已暂停' : '离线'
+      );
       setLocalIp('');
       $('onlineDuration').textContent = '网络断开';
       setTooltip($('onlineDuration'), '');
@@ -336,11 +382,11 @@ function refresh(onComplete, opts = {}) {
       lastPopupOnlineState = false;
       durationTicker.stop();
       if (paused) {
-        setStatus('已手动注销 · 自动登录暂停', '点「恢复登录」可恢复自动重连', 'wait');
+        setStatus('已手动注销 · 自动登录暂停', '点「恢复登录」可恢复自动重连', 'wait', '已暂停');
       } else if (res.unparseable) {
-        setStatus('未识别的网络', '当前网络需要网页登录（非校园网认证页）', 'wait');
+        setStatus('未识别的网络', '当前网络需要网页登录（非校园网认证页）', 'wait', '未识别');
       } else {
-        setStatus('未登录 · 需要认证', '已连上校园局域网，请点击登录', 'wait');
+        setStatus('未登录 · 需要认证', '已连上校园局域网，请点击登录', 'wait', '待认证');
       }
       $('btnLogin').classList.remove('online-mode');
       $('btnLoginText').textContent = paused ? '恢复登录' : '立即登录';
@@ -353,8 +399,12 @@ function refresh(onComplete, opts = {}) {
       setTooltip($('onlineDuration'), '');
     }
 
-    triggerTelemetryFade();
-    if (typeof onComplete === 'function') onComplete(res);
+    if (hasInitialRender) {
+      triggerTelemetryFade();
+    } else {
+      hasInitialRender = true;
+    }
+    flushRefreshCompleters(res);
   });
 }
 
@@ -364,13 +414,18 @@ const triggerTelemetryFade = () => triggerPulseAnimation('.dock-value');
 // --- 登录 / 重新验证 / 刷新状态 ---
 $('btnLogin')?.addEventListener('click', () => {
   const btn = $('btnLogin');
+  logoutConfirmCtrl.reset();
+  toggleIspSheet(false, false);
+
   if (btn.classList.contains('online-mode')) {
     btn.disabled = true;
     btn.classList.add('loading');
+    btn.setAttribute('aria-busy', 'true');
     $('btnLoginText').textContent = '刷新中…';
     refresh((res) => {
       btn.disabled = false;
       btn.classList.remove('loading');
+      btn.removeAttribute('aria-busy');
       if (!res) {
         $('btnLoginText').textContent = '立即登录';
         setMsg('后台未响应，请刷新插件', 'err');
@@ -381,12 +436,14 @@ $('btnLogin')?.addEventListener('click', () => {
 
   btn.disabled = true;
   btn.classList.add('loading');
+  btn.setAttribute('aria-busy', 'true');
   $('btnLoginText').textContent = '通信中…';
   setMsg('正在连接校园网登录网站验证…', 'info');
 
   chrome.runtime.sendMessage({ type: 'login' }, (res) => {
     btn.disabled = false;
     btn.classList.remove('loading');
+    btn.removeAttribute('aria-busy');
     const isNowOnline = !!(res && res.online);
     btn.classList.toggle('online-mode', isNowOnline);
     $('btnLoginText').textContent = isNowOnline ? '刷新状态' : '立即登录';
@@ -415,18 +472,27 @@ const logoutConfirmCtrl = createConfirmButton('btnLogout', {
   confirmText: '确认注销？',
   timeoutMs: 3000,
   onPrompt() {
+    toggleIspSheet(false, false);
     setMsg('再次点击「确认注销」即可下线断网', 'info', 3000);
   },
   onConfirm() {
     const btn = $('btnLogout');
     btn.disabled = true;
+    btn.setAttribute('aria-busy', 'true');
     setMsg('正在向登录网站请求注销下线…', 'info');
 
     chrome.runtime.sendMessage({ type: 'logout' }, (res) => {
-      btn.disabled = false;
+      btn.removeAttribute('aria-busy');
       if (chrome.runtime.lastError || !res) {
+        btn.disabled = false;
         setMsg('注销请求超时，请到登录网站手动操作', 'err');
         return;
+      }
+      const loggedOut = !!(res.ok && !res.skipped);
+      if (loggedOut) {
+        lastPopupOnlineState = false;
+      } else {
+        btn.disabled = false;
       }
       setMsg(res.message || '注销完成', res.skipped ? 'info' : (res.ok ? 'ok' : 'err'));
       if (deferredRefreshTimer) clearTimeout(deferredRefreshTimer);
@@ -443,6 +509,7 @@ createCopyTrigger({
   target: 'ipChip',
   iconEl: 'copyIcon',
   getValue: () => (currentIp && currentIp !== '未检测到' && currentIp !== '未连接' ? currentIp : ''),
+  onEmpty: () => setMsg('当前未获取到本机 IP', 'info', 1800),
   onSuccess: () => setMsg('已复制 IP 到剪贴板', 'ok', 1600),
   onError: (ip) => setMsg(`IP 地址: ${ip}`, 'info', 2500)
 });
@@ -463,8 +530,10 @@ createCopyTrigger({
 const popGwTag = $('popGwTag');
 if (popGwTag) {
   const probeGateway = () => {
+    popGwTag.classList.add('probing');
     setMsg('正在探测网关 172.30.100.2 响应…', 'info', 1800);
     refresh((res) => {
+      popGwTag.classList.remove('probing');
       if (!res || !res.reachable) {
         setMsg('网关 172.30.100.2 当前不可达', 'err', 2400);
       } else {
@@ -482,14 +551,21 @@ if (popGwTag) {
   });
 }
 
+// --- 点击版本号胶囊、应用头像或未设置账号快速打开控制中心 ---
+function openSettingsAndClose(e) {
+  if (e) e.preventDefault();
+  if (chrome.runtime && chrome.runtime.openOptionsPage) {
+    chrome.runtime.openOptionsPage();
+  } else if (chrome.runtime && chrome.runtime.getURL) {
+    window.open(chrome.runtime.getURL('options.html'));
+  }
+  window.close();
+}
+
 const handleAccountAction = (e) => {
   e.stopPropagation();
   if (!currentAccount) {
-    if (chrome.runtime && chrome.runtime.openOptionsPage) {
-      chrome.runtime.openOptionsPage();
-    } else {
-      window.open(chrome.runtime.getURL('options.html'));
-    }
+    openSettingsAndClose(e);
     return;
   }
   privacyMask.toggle();
@@ -504,19 +580,8 @@ $('account')?.addEventListener('keydown', (e) => {
 });
 
 $('msgBox')?.addEventListener('click', () => {
-  if (lastStoredMsgKey) {
-    dismissedStoredMsgKey = lastStoredMsgKey;
-  }
-  userToastExpiresAt = 0;
-  popupToast.dismiss($('msgBox'));
+  dismissMsgBox();
 });
-
-// --- 点击版本号胶囊或应用头像快速打开设置页 ---
-function openSettingsAndClose(e) {
-  if (e) e.preventDefault();
-  chrome.runtime.openOptionsPage();
-  window.close();
-}
 
 // ver-pill 是 <span role="button" tabindex="0">：需要显式处理 Enter/Space，
 // 否则键盘用户 Tab 到它并按 Enter 不会有任何反应（原生 button 才不会这样）。
@@ -547,6 +612,10 @@ const ispQuickSheet = $('ispQuickSheet');
 
 function toggleIspSheet(forceOpen, restoreFocus = false) {
   if (!ispQuickSheet) return;
+  if (ispFocusOutTimer) {
+    clearTimeout(ispFocusOutTimer);
+    ispFocusOutTimer = null;
+  }
   const open = typeof forceOpen === 'boolean' ? forceOpen : !ispQuickSheet.classList.contains('open');
   ispQuickSheet.classList.toggle('open', open);
   ispQuickSheet.setAttribute('aria-hidden', open ? 'false' : 'true');
@@ -628,7 +697,9 @@ if (accountIspEl && ispQuickSheet) {
 
   ispQuickSheet.addEventListener('focusout', () => {
     if (!ispQuickSheet.classList.contains('open')) return;
-    setTimeout(() => {
+    if (ispFocusOutTimer) clearTimeout(ispFocusOutTimer);
+    ispFocusOutTimer = setTimeout(() => {
+      ispFocusOutTimer = null;
       if (!ispQuickSheet.classList.contains('open')) return;
       const active = document.activeElement;
       if (!ispQuickSheet.contains(active) && active !== accountIspEl) {
@@ -642,13 +713,17 @@ if (accountIspEl && ispQuickSheet) {
       toggleIspSheet(false, false);
     }
   });
-
-  document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape' && ispQuickSheet.classList.contains('open')) {
-      toggleIspSheet(false, true);
-    }
-  });
 }
+
+document.addEventListener('keydown', (e) => {
+  if (e.key !== 'Escape') return;
+  if (ispQuickSheet && ispQuickSheet.classList.contains('open')) {
+    e.preventDefault();
+    toggleIspSheet(false, true);
+    return;
+  }
+  dismissMsgBox();
+});
 
 // --- 同步与切换深色/浅色主题 (Component: createThemeManager) ---
 const popupThemeManager = createThemeManager({
@@ -657,7 +732,7 @@ const popupThemeManager = createThemeManager({
   onNotify: (msg) => setMsg(msg, 'info', 1800)
 });
 
-chrome.storage.onChanged.addListener((changes, area) => {
+const onPopupStorageChanged = (changes, area) => {
   if (area !== 'local') return;
   if (changes.isp) {
     syncIspDisplay(changes.isp.newValue);
@@ -666,8 +741,10 @@ chrome.storage.onChanged.addListener((changes, area) => {
     currentAccount = typeof changes.account.newValue === 'string' ? changes.account.newValue : '';
     updateAccountDisplay();
   }
-});
+};
+chrome.storage.onChanged.addListener(onPopupStorageChanged);
 
+initVersionBadge();
 initAccent();
 initHoverTooltips();
 refresh();
@@ -682,11 +759,19 @@ window.addEventListener('pagehide', () => {
     clearTimeout(deferredRefreshTimer);
     deferredRefreshTimer = null;
   }
+  if (ispFocusOutTimer) {
+    clearTimeout(ispFocusOutTimer);
+    ispFocusOutTimer = null;
+  }
   if (statusRippleRaf && typeof cancelAnimationFrame === 'function') {
     cancelAnimationFrame(statusRippleRaf);
     statusRippleRaf = 0;
   }
+  refreshCompleters = [];
   durationTicker.stop();
   logoutConfirmCtrl.reset();
+  if (chrome.storage && chrome.storage.onChanged && typeof chrome.storage.onChanged.removeListener === 'function') {
+    chrome.storage.onChanged.removeListener(onPopupStorageChanged);
+  }
   if (privacyMask && privacyMask.destroy) privacyMask.destroy();
 });

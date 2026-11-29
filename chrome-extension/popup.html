@@ -14,16 +14,16 @@
       <div class="brand">
         <div class="brand-avatar-box" id="brandAvatar" title="点击打开控制中心" aria-label="打开控制中心" role="button" tabindex="0">
           <img src="icons/icon32.png" alt="" class="brand-img">
-          <span class="avatar-beacon" id="avatarBeacon"></span>
+          <span class="avatar-beacon" id="avatarBeacon" aria-hidden="true"></span>
         </div>
         <div class="brand-meta">
           <span class="brand-name">校园网自动登录</span>
         </div>
       </div>
       <div class="header-tools">
-        <span class="ver-pill" id="ver" title="点击打开控制中心" role="button" tabindex="0">v1.0.0</span>
+        <span class="ver-pill" id="ver" title="点击打开控制中心" aria-label="打开控制中心" role="button" tabindex="0">v1.0.0</span>
         <button type="button" id="btnThemeToggle" class="icon-btn theme-btn" title="切换深色/浅色模式" aria-label="切换深色/浅色模式">
-          <svg class="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
+          <svg class="icon-sun" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
             <circle cx="12" cy="12" r="5"/>
             <line x1="12" y1="1" x2="12" y2="3"/>
             <line x1="12" y1="21" x2="12" y2="23"/>
@@ -34,12 +34,12 @@
             <line x1="4.22" y1="19.78" x2="5.64" y2="18.36"/>
             <line x1="18.36" y1="5.64" x2="19.78" y2="4.22"/>
           </svg>
-          <svg class="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
+          <svg class="icon-moon" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
             <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>
           </svg>
         </button>
         <button type="button" id="btnRefresh" class="icon-btn" title="刷新状态" aria-label="刷新状态">
-          <svg class="icon-refresh" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+          <svg class="icon-refresh" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
             <path d="M21.5 2v6h-6M21.34 15.57a10 10 0 1 1-.57-8.38l5.67-5.67"/>
           </svg>
         </button>
@@ -47,14 +47,14 @@
     </header>
 
     <!-- Ambient Hero Status Card (Live Glowing Mesh Card) -->
-    <section class="card status-card" id="statusCard">
+    <section class="card status-card" id="statusCard" aria-label="网络连接状态">
       <div class="status-ambient-backdrop" aria-hidden="true">
         <div class="status-glow"></div>
         <div class="status-ripple-wave" id="statusRippleWave"></div>
       </div>
-      
+
       <div class="status-main">
-        <div class="status-beacon">
+        <div class="status-beacon" aria-hidden="true">
           <span class="pulse-ring"></span>
           <span class="dot"></span>
         </div>
@@ -67,8 +67,8 @@
 
       <div class="status-bottom-bar">
         <!-- Pill IP Tag with Click Feedback -->
-        <div class="ip-capsule" id="ipChip" title="点击复制本机 IP" role="button" tabindex="0">
-          <div class="ip-prefix">
+        <div class="ip-capsule" id="ipChip" title="点击复制本机 IP" aria-label="本机 IP，点击复制" role="button" tabindex="0">
+          <div class="ip-prefix" aria-hidden="true">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>
             <span>IP</span>
           </div>
@@ -81,19 +81,19 @@
           </span>
         </div>
 
-        <span class="gw-route-pill" id="popGwTag" role="button" tabindex="0" title="点击探测网关响应状态 (172.30.100.2)">
-          <span class="gw-route-dot"></span>
+        <span class="gw-route-pill" id="popGwTag" role="button" tabindex="0" title="点击探测网关响应状态 (172.30.100.2)" aria-label="探测网关 172.30.100.2 响应状态">
+          <span class="gw-route-dot" aria-hidden="true"></span>
           <span>172.30.100.2</span>
         </span>
       </div>
     </section>
 
     <!-- Seamless Metrics Dock (2x2 对称四格 Bento 布局) -->
-    <section class="metrics-dock">
+    <section class="metrics-dock" aria-label="网络实时指标">
       <!-- 1: 在线时长 -->
       <div class="dock-item">
         <div class="dock-head">
-          <svg class="dock-icon amber" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
+          <svg class="dock-icon amber" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
           <span>在线时长</span>
         </div>
         <div class="dock-value" id="onlineDuration">—</div>
@@ -102,9 +102,9 @@
       <!-- 2: 网关延迟 (动态信号脉冲波) -->
       <div class="dock-item">
         <div class="dock-head">
-          <svg class="dock-icon emerald" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M22 12h-4l-3 9L9 3l-3 9H2"/></svg>
+          <svg class="dock-icon emerald" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M22 12h-4l-3 9L9 3l-3 9H2"/></svg>
           <span>网关延迟</span>
-          <div class="dock-sparkline" id="popPingSparkline" title="心跳延迟波动走势">
+          <div class="dock-sparkline" id="popPingSparkline" role="img" aria-label="心跳延迟波动走势" title="心跳延迟波动走势">
             <span class="spark-bar"></span>
             <span class="spark-bar"></span>
             <span class="spark-bar"></span>
@@ -114,13 +114,13 @@
             <span class="spark-bar"></span>
           </div>
         </div>
-        <div class="dock-value" id="popPing">—</div>
+        <div class="dock-value mono" id="popPing">—</div>
       </div>
 
       <!-- 3: 已用流量 -->
-      <div class="dock-item flow-dock-item" id="flowDockItem" tabindex="0">
+      <div class="dock-item flow-dock-item" id="flowDockItem" tabindex="0" aria-label="已用流量">
         <div class="dock-head">
-          <svg class="dock-icon purple" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+          <svg class="dock-icon purple" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
             <path d="M7 10l5-5 5 5"/>
             <path d="M12 5v14"/>
             <path d="M17 14l-5 5-5-5"/>
@@ -138,20 +138,20 @@
       <!-- 4: 当前账号 (安全认证身份徽章 + 内嵌直选面板组件) -->
       <div class="dock-item" id="accountDockItem">
         <div class="dock-head">
-          <svg class="dock-icon blue" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>
+          <svg class="dock-icon blue" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>
           <span>认证账号</span>
           <span class="isp-badge" id="accountIsp" role="button" tabindex="0" aria-haspopup="true" aria-expanded="false" aria-controls="ispQuickSheet" title="点击展开运营商直选面板 (校园/电信/联通/其他)">校园</span>
         </div>
         <div class="dock-value-row">
           <div class="dock-value mono ellipsis" id="account" role="button" tabindex="0" aria-label="认证账号，未设置或点击切换防窥遮罩" title="点击切换自习室防窥模式">—</div>
           <div class="dock-btn-group">
-            <button type="button" class="dock-copy-btn" id="btnToggleMask" title="自习室防窥模式开关" aria-label="自习室防窥模式开关">
-              <svg id="maskIcon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <button type="button" class="dock-copy-btn" id="btnToggleMask" title="自习室防窥模式开关" aria-label="自习室防窥模式开关" aria-pressed="false">
+              <svg id="maskIcon" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                 <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/>
               </svg>
             </button>
             <button type="button" class="dock-copy-btn" id="btnCopyAccount" title="点击复制账号" aria-label="点击复制账号">
-              <svg id="copyAccountIcon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <svg id="copyAccountIcon" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                 <rect x="9" y="9" width="13" height="13" rx="2" ry="2"/>
                 <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>
               </svg>
@@ -169,24 +169,27 @@
     </section>
 
     <!-- Alert / Toast Capsule (操作或异常时灵动滑入) -->
-    <div class="msg-box" id="msgBox" role="status" aria-live="polite">
-      <span class="msg-icon" id="msgIcon"></span>
+    <div class="msg-box" id="msgBox" role="status" aria-live="polite" title="点击关闭提示">
+      <span class="msg-icon" id="msgIcon" aria-hidden="true"></span>
       <span class="msg-text" id="msg"></span>
     </div>
 
     <!-- Action Buttons with Animated Shimmer Light Beam -->
     <div class="actions-group">
       <button type="button" id="btnLogin" class="btn-primary">
-        <span class="btn-shimmer"></span>
-        <span class="btn-spinner"></span>
-        <svg class="btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
+        <span class="btn-shimmer" aria-hidden="true"></span>
+        <span class="btn-spinner" aria-hidden="true"></span>
+        <svg class="btn-icon btn-icon-login" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
           <polygon points="5 3 19 12 5 21 5 3"/>
+        </svg>
+        <svg class="btn-icon btn-icon-refresh" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M21.5 2v6h-6M21.34 15.57a10 10 0 1 1-.57-8.38l5.67-5.67"/>
         </svg>
         <span id="btnLoginText">立即登录</span>
       </button>
 
       <button type="button" id="btnLogout" class="btn-secondary" title="注销下线当前校园网会话">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+        <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
           <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/>
           <polyline points="16 17 21 12 16 7"/>
           <line x1="21" y1="12" x2="9" y2="12"/>
@@ -198,12 +201,12 @@
     <!-- Footer Toolbar -->
     <footer class="footer">
       <a href="#" id="openOptions" class="foot-link" title="打开控制中心">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+        <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
         <span>控制中心</span>
       </a>
-      <span class="foot-sep"></span>
+      <span class="foot-sep" aria-hidden="true"></span>
       <a href="http://172.30.100.2/" target="_blank" rel="noopener noreferrer" class="foot-link" title="打开校园网登录网站">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>
+        <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>
         <span>登录网站</span>
       </a>
     </footer>
