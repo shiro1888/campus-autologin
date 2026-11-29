@@ -106,6 +106,8 @@ const logoutConfirmBtn = createConfirmButton({
 function updateTopology(res) {
   const clientIp = $('topoClientIp');
   if (!clientIp) return;
+  const topoStrip = $('networkTopology');
+  const clientNode = $('topoNodeClient');
   const pingVal = $('topoPingVal');
   const pingChip = $('topoPingChip');
   const authVal = $('topoAuthVal');
@@ -115,14 +117,27 @@ function updateTopology(res) {
   const linkPing = $('topoLinkPing');
   const linkAuth = $('topoLinkAuth');
 
+  const setTopoState = (state) => {
+    if (!topoStrip || !topoStrip.classList) return;
+    topoStrip.classList.toggle('topo-state-on', state === 'on');
+    topoStrip.classList.toggle('topo-state-wait', state === 'wait');
+    topoStrip.classList.toggle('topo-state-off', state === 'off');
+  };
+
   if (!res) {
+    setTopoState('off');
     clientIp.textContent = '未获取到';
+    setTelemetryAria(clientNode, '本机设备，暂未获取到局域网 IP，点击刷新状态');
     if (pingVal) pingVal.textContent = '离线';
-    if (pingChip) pingChip.className = 'topo-chip-badge off';
+    if (pingChip) {
+      pingChip.className = 'topo-chip-badge off';
+      setTooltip(pingChip, '网关未响应');
+    }
     if (authVal) authVal.textContent = '未连接';
     if (authChip) authChip.className = 'topo-chip-badge off';
     if (internetVal) internetVal.textContent = '无网络';
     setTooltip(internetNode, '在线时点击刷新连通状态，离线时点击立即登录');
+    setTelemetryAria(internetNode, '广域互联网未连接，点击立即登录');
     if (linkPing) linkPing.className = 'topo-link off';
     if (linkAuth) linkAuth.className = 'topo-link off';
     return;
@@ -131,13 +146,13 @@ function updateTopology(res) {
   const raw = res.raw || {};
   const ip = [raw.v4ip, raw.ss5].find((v) => v && v !== '0.0.0.0') || '';
   clientIp.textContent = ip || (res.reachable ? '已连接网关' : '未连接');
+  setTelemetryAria(clientNode, ip ? `本机设备 IP ${ip}，点击复制` : '本机设备，点击刷新状态');
 
-  if (res.pingMs !== undefined && res.pingMs >= 0) {
-    if (pingVal) pingVal.textContent = res.pingMs + ' ms';
-    if (pingChip) pingChip.className = 'topo-chip-badge ' + (res.pingMs <= 50 ? 'fast' : (res.pingMs <= 150 ? 'normal' : 'slow'));
-  } else {
-    if (pingVal) pingVal.textContent = res.reachable ? '< 10 ms' : '超时';
-    if (pingChip) pingChip.className = 'topo-chip-badge ' + (res.reachable ? 'fast' : 'off');
+  const pingMeta = classifyPing(res.pingMs, res.reachable);
+  if (pingVal) pingVal.textContent = pingMeta.text;
+  if (pingChip) {
+    pingChip.className = 'topo-chip-badge ' + (res.reachable ? pingMeta.grade : 'off');
+    setTooltip(pingChip, pingMeta.tooltip);
   }
 
   if (linkPing) {
@@ -145,22 +160,28 @@ function updateTopology(res) {
   }
 
   if (!res.reachable) {
+    setTopoState('off');
     if (authVal) authVal.textContent = '连接失败';
     if (authChip) authChip.className = 'topo-chip-badge off';
     if (internetVal) internetVal.textContent = '未连接';
     setTooltip(internetNode, '网关不可达 · 点击尝试立即登录');
+    setTelemetryAria(internetNode, '广域互联网未连接，网关不可达，点击尝试立即登录');
     if (linkAuth) linkAuth.className = 'topo-link off';
   } else if (res.online) {
+    setTopoState('on');
     if (authVal) authVal.textContent = '已认证 ✓';
     if (authChip) authChip.className = 'topo-chip-badge on';
     if (internetVal) internetVal.textContent = '认证放行 ✓';
     setTooltip(internetNode, '外网链路畅通 · 点击刷新连通状态');
+    setTelemetryAria(internetNode, '广域互联网已认证放行，点击刷新连通状态');
     if (linkAuth) linkAuth.className = 'topo-link on';
   } else {
+    setTopoState('wait');
     if (authVal) authVal.textContent = res.manualLogout ? '已暂停' : '待认证';
     if (authChip) authChip.className = 'topo-chip-badge wait';
     if (internetVal) internetVal.textContent = '局域网受限';
     setTooltip(internetNode, '外网未放行 · 点击立即登录');
+    setTelemetryAria(internetNode, '广域互联网受限待认证，点击立即登录');
     if (linkAuth) linkAuth.className = 'topo-link wait';
   }
 }
@@ -427,7 +448,10 @@ function refreshStatus(cb) {
     clearTimeout(statusSpinTimer);
     statusSpinTimer = null;
   }
-  if (checkBtn) checkBtn.classList.add('spinning');
+  if (checkBtn) {
+    checkBtn.classList.add('spinning');
+    checkBtn.setAttribute('aria-busy', 'true');
+  }
   if (topoStrip) topoStrip.classList.add('probing');
 
   const stopSpin = () => {
@@ -437,7 +461,10 @@ function refreshStatus(cb) {
     if (statusSpinTimer) clearTimeout(statusSpinTimer);
     statusSpinTimer = setTimeout(() => {
       statusSpinTimer = null;
-      if (checkBtn) checkBtn.classList.remove('spinning');
+      if (checkBtn) {
+        checkBtn.classList.remove('spinning');
+        checkBtn.removeAttribute('aria-busy');
+      }
       const topo = $('networkTopology');
       if (topo) topo.classList.remove('probing');
     }, remaining);
@@ -586,7 +613,9 @@ function refreshStatus(cb) {
 
     updateTopology(res);
     healthMeter.render(res);
-    triggerTelemetryFade();
+    if (currentSectionKey === 'overview') {
+      triggerTelemetryFade();
+    }
     if (cb) cb();
   });
 }
@@ -704,6 +733,18 @@ let currentSectionKey = 'overview';
 let lastIndicatorW = 0;
 let lastIndicatorH = 0;
 let sidebarResizeRaf = 0;
+let onSidebarResize = null;
+let onSidebarHashChange = null;
+let authInFlightCount = 0;
+
+/** 引用计数管理拓扑条认证态，避免并发登录请求提前清掉流光状态 */
+function setTopologyAuthenticating(delta) {
+  authInFlightCount = Math.max(0, authInFlightCount + delta);
+  const topoStrip = $('networkTopology');
+  if (topoStrip && topoStrip.classList) {
+    topoStrip.classList.toggle('authenticating', authInFlightCount > 0);
+  }
+}
 
 function updateSidebarIndicator(activeNavEl, immediate = false) {
   const ind = $('sidebarNavIndicator');
@@ -825,8 +866,13 @@ function initSidebarNavigation() {
       updateSidebarIndicator($(SECTION_META[currentSectionKey].navId), true);
     });
   }
+  if (typeof document !== 'undefined' && document.fonts && document.fonts.ready && typeof document.fonts.ready.then === 'function') {
+    document.fonts.ready.then(() => {
+      updateSidebarIndicator($(SECTION_META[currentSectionKey].navId), true);
+    });
+  }
   if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
-    window.addEventListener('resize', () => {
+    onSidebarResize = () => {
       if (sidebarResizeRaf) return;
       const run = () => {
         sidebarResizeRaf = 0;
@@ -837,13 +883,29 @@ function initSidebarNavigation() {
       } else {
         run();
       }
-    }, { passive: true });
+    };
+    window.addEventListener('resize', onSidebarResize, { passive: true });
+
+    onSidebarHashChange = () => {
+      try {
+        const h = (window.location && typeof window.location.hash === 'string')
+          ? window.location.hash.replace(/^#/, '')
+          : '';
+        if (SECTION_META[h] && h !== currentSectionKey) {
+          switchOptionsSection(h, false);
+        }
+      } catch (_) {}
+    };
+    window.addEventListener('hashchange', onSidebarHashChange);
   }
 }
 
 // --- 保存并连接 ---
 $('form').addEventListener('submit', (e) => {
   e.preventDefault();
+  if (typeof closeAllCustomSelects === 'function') {
+    closeAllCustomSelects();
+  }
 
   // 只有「测试登录」才需要凭据；非凭据设置先保存下来（U6）
   if (!hasCredentials()) {
@@ -856,21 +918,25 @@ $('form').addEventListener('submit', (e) => {
     let firstInvalid = null;
     if (!s.account) {
       const acc = $('account');
-      acc.classList.add('field-invalid');
-      acc.setAttribute('aria-invalid', 'true');
-      acc.setAttribute('aria-describedby', 'accountError');
+      if (acc) {
+        acc.classList.add('field-invalid');
+        acc.setAttribute('aria-invalid', 'true');
+        acc.setAttribute('aria-describedby', 'accountError');
+        firstInvalid = firstInvalid || acc;
+      }
       const errEl = $('accountError');
       if (errEl) errEl.textContent = '上网账号不能为空，请填写手机号或学号';
-      firstInvalid = firstInvalid || acc;
     }
     if (!s.password) {
       const pwd = $('password');
-      pwd.classList.add('field-invalid');
-      pwd.setAttribute('aria-invalid', 'true');
-      pwd.setAttribute('aria-describedby', 'passwordError');
+      if (pwd) {
+        pwd.classList.add('field-invalid');
+        pwd.setAttribute('aria-invalid', 'true');
+        pwd.setAttribute('aria-describedby', 'passwordError');
+        firstInvalid = firstInvalid || pwd;
+      }
       const errEl = $('passwordError');
       if (errEl) errEl.textContent = '认证密码不能为空，请填写校园网密码';
-      firstInvalid = firstInvalid || pwd;
     }
     if (firstInvalid) firstInvalid.focus();
     return;
@@ -879,26 +945,26 @@ $('form').addEventListener('submit', (e) => {
   const btn = $('btnSave');
   btn.disabled = true;
   btn.classList.add('loading');
+  btn.setAttribute('aria-busy', 'true');
   $('btnSaveText').textContent = '正在保存并连接…';
   showToast('正在向校园网登录网站发起验证…', 'info');
-  const topoStrip = $('networkTopology');
-  if (topoStrip) topoStrip.classList.add('authenticating');
+  setTopologyAuthenticating(1);
 
   save((ok) => {
     if (!ok) {
       btn.disabled = false;
       btn.classList.remove('loading');
+      btn.removeAttribute('aria-busy');
       $('btnSaveText').textContent = '保存并连接';
-      const topo = $('networkTopology');
-      if (topo) topo.classList.remove('authenticating');
+      setTopologyAuthenticating(-1);
       return;
     }
     chrome.runtime.sendMessage({ type: 'login' }, (res) => {
       btn.disabled = false;
       btn.classList.remove('loading');
+      btn.removeAttribute('aria-busy');
       $('btnSaveText').textContent = '保存并连接';
-      const topo = $('networkTopology');
-      if (topo) topo.classList.remove('authenticating');
+      setTopologyAuthenticating(-1);
 
       if (chrome.runtime.lastError || !res) {
         showToast('保存成功，但后台未响应测试请求', 'err');
@@ -939,14 +1005,14 @@ $('btnCheckStatus').addEventListener('click', () => {
 $('btnLoginNow').addEventListener('click', () => {
   const btn = $('btnLoginNow');
   btn.disabled = true;
+  btn.setAttribute('aria-busy', 'true');
   showToast('正在请求登录…', 'info');
-  const topoStrip = $('networkTopology');
-  if (topoStrip) topoStrip.classList.add('authenticating');
+  setTopologyAuthenticating(1);
 
   chrome.runtime.sendMessage({ type: 'login' }, (res) => {
     btn.disabled = false;
-    const topo = $('networkTopology');
-    if (topo) topo.classList.remove('authenticating');
+    btn.removeAttribute('aria-busy');
+    setTopologyAuthenticating(-1);
     if (chrome.runtime.lastError || !res) {
       showToast('后台未响应', 'err');
       return;
@@ -981,11 +1047,14 @@ $('btnLoginNow').addEventListener('click', () => {
 createCopyTrigger({
   triggerEl: $('cardStatIp'),
   badgeEl: $('ipCopyPill'),
+  copiedText: '已复制 ✓',
+  defaultPillText: '点击复制',
   getText: () => {
     const ip = $('stIp')?.textContent?.trim();
     return (ip && ip !== '—' && ip !== '正在获取…' && ip !== '未获取到') ? ip : '';
   },
   onCopied: (ip) => showToast('已复制本机 IP: ' + ip, 'ok'),
+  onEmpty: () => showToast('暂无可复制的本机 IP', 'info'),
   onError: () => showToast('复制失败', 'err')
 });
 
@@ -1009,6 +1078,7 @@ createCopyTrigger({
     return (match && match[1]) ? match[1] : '';
   },
   onCopied: (mac) => showToast('已复制物理 MAC: ' + mac, 'ok'),
+  onEmpty: () => showToast('暂无可复制的物理 MAC', 'info'),
   onError: () => showToast('复制失败', 'err')
 });
 
@@ -1108,6 +1178,7 @@ $('btnResetDefaults').addEventListener('click', () => {
           showToast('恢复默认设置失败，请重试', 'err');
           return;
         }
+        passwordToggle.rehide();
         setDirtyState(false);
         load();
         chrome.runtime.sendMessage({ type: 'settingsChanged' }, () => { void chrome.runtime.lastError; });
@@ -1276,6 +1347,7 @@ if ($('btnImportConfig') && $('importFileInput')) {
             showToast('导入失败：写入本地配置时出错', 'err');
             return;
           }
+          passwordToggle.rehide();
           setDirtyState(false);
           load();
           chrome.runtime.sendMessage({ type: 'settingsChanged' }, () => { void chrome.runtime.lastError; });
@@ -1291,7 +1363,9 @@ if ($('btnImportConfig') && $('importFileInput')) {
   });
 }
 
-chrome.storage.onChanged.addListener((changes, area) => {
+/** 绑定跨页面 storage 变更监听（在 pagehide 时可清理，避免 BfCache/生命周期泄露） */
+let onOptionsStorageChanged = null;
+chrome.storage.onChanged.addListener((onOptionsStorageChanged = (changes, area) => {
   if (area !== 'local') return;
   if (changes.lastResult) {
     const r = changes.lastResult.newValue;
@@ -1319,7 +1393,7 @@ chrome.storage.onChanged.addListener((changes, area) => {
       syncIspQuickPills();
     }
   }
-});
+}));
 
 // 输入时即刻清除表单校验失败高亮与错误提示
 $('account')?.addEventListener('input', () => clearFieldError('account'));
@@ -1408,6 +1482,14 @@ window.addEventListener('pagehide', () => {
   if (sidebarResizeRaf && typeof cancelAnimationFrame === 'function') {
     cancelAnimationFrame(sidebarResizeRaf);
     sidebarResizeRaf = 0;
+  }
+  if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+    if (onSidebarResize) window.removeEventListener('resize', onSidebarResize);
+    if (onSidebarHashChange) window.removeEventListener('hashchange', onSidebarHashChange);
+  }
+  if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.onChanged &&
+      typeof chrome.storage.onChanged.removeListener === 'function') {
+    chrome.storage.onChanged.removeListener(onOptionsStorageChanged);
   }
   durationTicker.stop();
   logoutConfirmBtn.reset();

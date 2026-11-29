@@ -23,8 +23,8 @@
     <aside class="card app-sidebar" aria-label="控制中心导航">
       <div class="sidebar-brand">
         <div class="logo-box">
-          <img src="icons/icon48.png" alt="Logo" class="logo-img">
-          <span class="logo-beacon" id="logoBeacon"></span>
+          <img src="icons/icon48.png" alt="校园网自动登录" class="logo-img">
+          <span class="logo-beacon" id="logoBeacon" aria-hidden="true"></span>
         </div>
         <div class="sidebar-brand-text">
           <h1>校园网自动登录</h1>
@@ -151,10 +151,10 @@
 
     <!-- Live Network Route Topology Pipeline (动态全链路拓扑指示器) -->
     <div class="network-topology-strip" id="networkTopology">
-      <div class="topo-step topo-client" id="topoNodeClient" role="button" tabindex="0" title="点击复制本机局域网 IP">
+      <div class="topo-step topo-client" id="topoNodeClient" role="button" tabindex="0" aria-label="本机设备，点击复制本机局域网 IP" title="点击复制本机局域网 IP">
         <div class="topo-badge-icon blue">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="3" width="20" height="14" rx="2" ry="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg>
-          <span class="topo-beacon-dot"></span>
+          <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="3" width="20" height="14" rx="2" ry="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg>
+          <span class="topo-beacon-dot" aria-hidden="true"></span>
         </div>
         <div class="topo-meta">
           <span class="topo-tag">本机设备</span>
@@ -168,15 +168,15 @@
           <div class="topo-line-packets"></div>
         </div>
         <div class="topo-chip-badge" id="topoPingChip" title="网关响应延迟">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M22 12h-4l-3 9L9 3l-3 9H2"/></svg>
+          <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M22 12h-4l-3 9L9 3l-3 9H2"/></svg>
           <span id="topoPingVal">探测中</span>
         </div>
       </div>
 
-      <div class="topo-step topo-gateway" id="topoNodeGateway" role="button" tabindex="0" title="点击重新探测网关状态与延迟 (172.30.100.2)">
+      <div class="topo-step topo-gateway" id="topoNodeGateway" role="button" tabindex="0" aria-label="校园网关，点击重新探测网关状态与延迟" title="点击重新探测网关状态与延迟 (172.30.100.2)">
         <div class="topo-badge-icon emerald">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="2" width="20" height="8" rx="2" ry="2"/><rect x="2" y="14" width="20" height="8" rx="2" ry="2"/><line x1="6" y1="6" x2="6.01" y2="6"/><line x1="6" y1="18" x2="6.01" y2="18"/></svg>
-          <span class="topo-beacon-dot"></span>
+          <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="2" width="20" height="8" rx="2" ry="2"/><rect x="2" y="14" width="20" height="8" rx="2" ry="2"/><line x1="6" y1="6" x2="6.01" y2="6"/><line x1="6" y1="18" x2="6.01" y2="18"/></svg>
+          <span class="topo-beacon-dot" aria-hidden="true"></span>
         </div>
         <div class="topo-meta">
           <span class="topo-tag">校园网关 (ePortal)</span>
@@ -190,15 +190,15 @@
           <div class="topo-line-packets"></div>
         </div>
         <div class="topo-chip-badge" id="topoAuthChip" title="认证状态">
-          <span class="topo-chip-dot"></span>
+          <span class="topo-chip-dot" aria-hidden="true"></span>
           <span id="topoAuthVal">认证状态</span>
         </div>
       </div>
 
-      <div class="topo-step topo-internet" id="topoNodeInternet" role="button" tabindex="0" title="在线时点击刷新连通状态，离线时点击立即登录">
+      <div class="topo-step topo-internet" id="topoNodeInternet" role="button" tabindex="0" aria-label="广域互联网，点击刷新连通状态或立即登录" title="在线时点击刷新连通状态，离线时点击立即登录">
         <div class="topo-badge-icon purple">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>
-          <span class="topo-beacon-dot"></span>
+          <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>
+          <span class="topo-beacon-dot" aria-hidden="true"></span>
         </div>
         <div class="topo-meta">
           <span class="topo-tag">广域互联网</span>
@@ -256,7 +256,7 @@
         <div class="stat-sub text-muted">172.30.100.2 响应耗时</div>
       </div>
 
-      <div class="stat-card flow-stat-card" id="cardStatFlow" tabindex="0">
+      <div class="stat-card flow-stat-card" id="cardStatFlow" role="group" tabindex="0" aria-label="校园网流量统计">
         <div class="stat-label">
           <div class="stat-badge purple">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
@@ -597,7 +597,7 @@
   <div class="modal-overlay" id="confirmModalOverlay" role="dialog" aria-modal="true" aria-labelledby="confirmModalTitle" aria-describedby="confirmModalDesc" aria-hidden="true">
     <div class="modal-card">
       <div class="modal-header">
-        <div class="modal-icon-badge danger">
+        <div class="modal-icon-badge danger" aria-hidden="true">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
         </div>
         <div class="modal-title-wrap">
