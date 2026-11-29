@@ -150,24 +150,34 @@ function updateAccountDisplay() {
       maskBtn.disabled = true;
       maskBtn.setAttribute('aria-pressed', 'false');
       setTooltip(maskBtn, '未设置账号，无需防窥');
+      maskBtn.setAttribute('aria-label', '未设置账号，无需防窥');
     }
     if (copyBtn) {
       copyBtn.disabled = true;
       setTooltip(copyBtn, '未设置账号，无法复制');
+      copyBtn.setAttribute('aria-label', '未设置账号，无法复制');
     }
     return;
   }
 
+  const masked = privacyMask.isMasked();
   if (maskBtn) {
     maskBtn.disabled = false;
+    maskBtn.classList.toggle('active', masked);
+    maskBtn.setAttribute('aria-pressed', masked ? 'true' : 'false');
+    const maskTip = masked
+      ? '当前：自习室防窥（点击显示明文）'
+      : '当前：明文显示（点击开启自习室防窥）';
+    setTooltip(maskBtn, maskTip);
+    maskBtn.setAttribute('aria-label', maskTip);
   }
   if (copyBtn) {
     copyBtn.disabled = false;
     setTooltip(copyBtn, '点击复制账号');
+    copyBtn.setAttribute('aria-label', '点击复制账号');
   }
   accEl.classList.remove('unset');
 
-  const masked = privacyMask.isMasked();
   if (masked) {
     const maskedText = maskAccount(currentAccount);
     accEl.textContent = maskedText;
