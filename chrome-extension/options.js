@@ -186,8 +186,6 @@ function updateTopology(res) {
   }
 }
 
-
-
 /** 主题切换管理组件 (Component: createThemeManager) */
 const themeManager = createThemeManager({
   toggleBtnId: 'btnThemeToggle',
@@ -195,8 +193,6 @@ const themeManager = createThemeManager({
   supportAuto: true,
   onNotify: (msg) => showToast(msg, 'info')
 });
-
-
 
 // 下拉选择组件（formatOptionContent / syncCustomSelect / closeAllCustomSelects / initCustomSelects）
 // 已抽象为全局通用组件，定义于 common.js。
@@ -512,7 +508,9 @@ function refreshStatus(cb) {
       setTelemetryAria('stIp', '本机局域网 IP 暂不可用');
       setTelemetryAria('stMac', '物理 MAC 地址暂不可用');
       $('stTime').textContent = '—';
-      $('stPing').textContent = '—';
+      const errPingEl = $('stPing');
+      errPingEl.className = 'stat-val';
+      errPingEl.textContent = '—';
       const errPingBadge = $('pingBadge');
       if (errPingBadge) {
         errPingBadge.className = 'latency-badge slow';
@@ -558,6 +556,7 @@ function refreshStatus(cb) {
     const badgeEl = $('pingBadge');
     const hist = Array.isArray(res.pingHistory) && res.pingHistory.length ? res.pingHistory : null;
     const pingMeta = classifyPing(res.pingMs, res.reachable);
+    pingEl.className = 'stat-val ping-' + pingMeta.grade;
     pingEl.textContent = pingMeta.text;
     if (badgeEl) {
       badgeEl.className = 'latency-badge ' + pingMeta.grade;

@@ -5047,7 +5047,9 @@ const fs = require('fs'), vm = require('vm'), assert = require('assert');
             self.assertEqual(used_vars - defined_vars, set(), f"{host_name} 存在未定义 CSS 变量")
 
         self.assertIn(".status-card.wait::after", popup_css)
-        self.assertIn("--bg-popover", options_css)
+        self.assertIn("--bg-popover: #ffffff;", options_css)
+        self.assertIn("--bg-popover: #0f172a;", options_css)
+        self.assertIn(".stat-val.ping-fast", options_css)
         with open(os.path.join(EXT_DIR, "content.js"), "r", encoding="utf-8") as f:
             content_src = f.read()
         self.assertIsNotNone(re.search(r"prefers-reduced-motion\s*:\s*reduce", content_src))
@@ -5145,14 +5147,40 @@ const fs = require('fs'), vm = require('vm'), assert = require('assert');
   }})().catch((e) => {{ console.error(e); process.exit(1); }});
 }}
 
-// 3. 结构契约核验：popup refreshCompleters / options setTopologyAuthenticating / content HUD aria-live / clean_history sort
+// 3. 结构契约与危险弹窗安全默认焦点核验
 {{
   const popSrc = fs.readFileSync({popup_path!r}, 'utf8');
   const optSrc = fs.readFileSync({options_path!r}, 'utf8');
   const cntSrc = fs.readFileSync({content_path!r}, 'utf8');
   assert.ok(popSrc.includes('refreshCompleters'), 'popup.js 应保留并发 refreshCompleters 队列');
   assert.ok(optSrc.includes('setTopologyAuthenticating'), 'options.js 应保留拓扑认证引用计数');
+  assert.ok(optSrc.includes("'stat-val ping-' + pingMeta.grade"), 'options.js 应同步设置延迟分级颜色类');
   assert.ok(cntSrc.includes("isErr ? 'alert' : 'status'"), 'content.js HUD 应为错误态设 role=alert');
+
+  // 3b. danger confirm modal 默认聚焦「取消」而非高危确认按钮
+  let initFocus = null;
+  const mkBtn = (id, danger) => ({{
+    id, textContent: '', disabled: false,
+    classList: {{ contains: (c) => danger && c === 'danger', add() {{}}, remove() {{}} }},
+    addEventListener() {{}}, setAttribute() {{}}, removeAttribute() {{}},
+    focus() {{ initFocus = id; }}
+  }});
+  const ov = {{
+    className: '', dataset: {{}},
+    classList: {{ contains: (c) => ov.className.includes(c), add: (c) => {{ ov.className = c; }}, remove() {{ ov.className = ''; }} }},
+    setAttribute() {{}}, addEventListener() {{}}, querySelectorAll: () => []
+  }};
+  const cBtn = mkBtn('cancelBtn', false), dBtn = mkBtn('confirmBtn', true);
+  const dCtx = {{
+    console, setTimeout: (fn) => {{ if (typeof fn === 'function') fn(); return 1; }}, clearTimeout() {{}},
+    document: {{
+      getElementById: (id) => ({{ overlay: ov, cancelBtn: cBtn, confirmBtn: dBtn, t: mkBtn('t', false), d: mkBtn('d', false) }})[id] || null,
+      addEventListener() {{}}, activeElement: null
+    }}
+  }};
+  vm.runInNewContext(fs.readFileSync({common_path!r}, 'utf8'), dCtx);
+  dCtx.createConfirmModal({{ overlayId: 'overlay', cancelBtnId: 'cancelBtn', confirmBtnId: 'confirmBtn', titleId: 't', descId: 'd' }}).confirm({{}});
+  assert.strictEqual(initFocus, 'cancelBtn', '带 danger 类的确认弹窗应默认聚焦取消按钮以防误触');
 }}
 """
         res = subprocess.run(["node", "-e", js], capture_output=True, text=True, encoding="utf-8", timeout=30)

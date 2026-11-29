@@ -802,8 +802,12 @@ function createConfirmModal(cfg = {}) {
     if (st.focusTimer) clearTimeout(st.focusTimer);
     st.focusTimer = setTimeout(() => {
       st.focusTimer = null;
-      if (overlay.classList.contains('open') && confirmBtn && typeof confirmBtn.focus === 'function') {
-        confirmBtn.focus();
+      if (!overlay.classList.contains('open')) return;
+      // 危险确认弹窗默认聚焦「取消」，防止用户按回车或空格误触发清空/重置等高危操作
+      const isDangerModal = !!(confirmBtn && confirmBtn.classList && confirmBtn.classList.contains('danger'));
+      const initialFocusEl = (isDangerModal && cancelBtn) ? cancelBtn : (confirmBtn || cancelBtn);
+      if (initialFocusEl && typeof initialFocusEl.focus === 'function') {
+        initialFocusEl.focus();
       }
     }, 40);
 

@@ -54,7 +54,7 @@
   --bg-dot-color: rgba(15, 23, 42, 0.048);
   --bg-card: rgba(255, 255, 255, 0.92);
   --bg-card-solid: #ffffff;
-  --bg-popover: rgba(255, 255, 255, 0.985);
+  --bg-popover: #ffffff;
   --bg-input: #ffffff;
   --stat-bg: rgba(248, 250, 252, 0.88);
   --bg-card-subtle: rgba(241, 245, 249, 0.88);
@@ -163,7 +163,7 @@
   --bg-dot-color: rgba(255, 255, 255, 0.048);
   --bg-card: rgba(17, 24, 39, 0.86);
   --bg-card-solid: #111827;
-  --bg-popover: rgba(15, 23, 42, 0.985);
+  --bg-popover: #0f172a;
   --bg-input: #0e1628;
   --stat-bg: rgba(15, 23, 38, 0.84);
   --bg-card-subtle: rgba(26, 36, 56, 0.78);
@@ -261,7 +261,7 @@
     --bg-dot-color: rgba(255, 255, 255, 0.048);
     --bg-card: rgba(17, 24, 39, 0.86);
     --bg-card-solid: #111827;
-    --bg-popover: rgba(15, 23, 42, 0.985);
+    --bg-popover: #0f172a;
     --bg-input: #0e1628;
     --stat-bg: rgba(15, 23, 38, 0.84);
     --bg-card-subtle: rgba(26, 36, 56, 0.78);
@@ -2113,9 +2113,10 @@ body {
   font-size: 16.5px;
 }
 
-.stat-val.text-accent {
-  color: var(--accent-fg);
-}
+.stat-val.ping-fast { color: #047857; }
+.stat-val.ping-good { color: #0e7490; }
+.stat-val.ping-normal { color: #b45309; }
+.stat-val.ping-slow { color: #b91c1c; }
 
 .stat-sub {
   font-size: 12px;
@@ -4178,6 +4179,11 @@ input[aria-invalid="true"] {
   box-shadow: 0 0 0 1px color-mix(in srgb, var(--primary) 20%, transparent), 0 4px 20px color-mix(in srgb, var(--primary) 18%, transparent);
 }
 
+[data-theme="dark"] .stat-val.ping-fast { color: #34d399; }
+[data-theme="dark"] .stat-val.ping-good { color: #22d3ee; }
+[data-theme="dark"] .stat-val.ping-normal { color: #fbbf24; }
+[data-theme="dark"] .stat-val.ping-slow { color: #f87171; }
+
 [data-theme="dark"] .badge-primary {
   background: color-mix(in srgb, var(--primary) 22%, transparent);
   color: var(--primary-hover);
@@ -4250,6 +4256,11 @@ input[aria-invalid="true"] {
     border-color: color-mix(in srgb, var(--primary) 42%, transparent);
     box-shadow: 0 0 0 1px color-mix(in srgb, var(--primary) 20%, transparent), 0 4px 20px color-mix(in srgb, var(--primary) 18%, transparent);
   }
+
+  :root:not([data-theme="light"]) .stat-val.ping-fast { color: #34d399; }
+  :root:not([data-theme="light"]) .stat-val.ping-good { color: #22d3ee; }
+  :root:not([data-theme="light"]) .stat-val.ping-normal { color: #fbbf24; }
+  :root:not([data-theme="light"]) .stat-val.ping-slow { color: #f87171; }
 
   :root:not([data-theme="light"]) .badge-primary {
     background: color-mix(in srgb, var(--primary) 22%, transparent);
