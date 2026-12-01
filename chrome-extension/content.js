@@ -724,11 +724,13 @@
                 window.removeEventListener('pagehide', onAbortHide);
                 if (settled) return;
                 try {
-                  if (detectPageError()) {
-                    showHud('登录失败：网关返回错误提示', 'error');
-                    report({ ok: false, online: false, message: '登录失败：网关返回错误提示' });
-                    return;
-                  }
+                  // 顺序很重要：先做权威判定，再参考页面文案。
+                  //
+                  // 门户的 chkstatus 是唯一可信的在线依据；页面文本只是辅助线索。
+                  // 门户登录页常在帮助区 / 公告区静态显示「密码错误」「停机」等字样，
+                  // 若先用 detectPageError() 判定，会把已经成功的登录误报成失败，
+                  // 并且那句早退会让下面的 directLogin 兜底永远不执行 —— 用户明明
+                  // 已经在线，却看到错误提示，而且彻底失去兜底机会。
                   const ok = await checkStatus();
                   if (settled) return;
                   if (ok) {
@@ -736,6 +738,8 @@
                     report({ ok: true, online: true, message: '登录成功，已确认在线' });
                     return;
                   }
+                  // 已经确认未在线，此时页面上的明确错误文案才作为「不要盲目重试」的
+                  // 依据保留：门户既然已经拒绝凭据，再发一次认证只会增加账号被锁风险。
                   if (detectPageError()) {
                     showHud('登录失败：网关返回错误提示', 'error');
                     report({ ok: false, online: false, message: '登录失败：网关返回错误提示' });

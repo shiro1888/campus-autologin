@@ -119,7 +119,7 @@ function updateTopology(res) {
 
   const setTopoState = (state) => {
     if (!topoStrip || !topoStrip.classList) return;
-    topoStrip.classList.toggle('topo-state-on', state === 'on');
+    // 只维护有样式的两个态：off / wait。在线态即基准外观，无需附加类。
     topoStrip.classList.toggle('topo-state-wait', state === 'wait');
     topoStrip.classList.toggle('topo-state-off', state === 'off');
   };

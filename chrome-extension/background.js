@@ -25,6 +25,9 @@ const DEFAULT_INTERVAL_MIN = 10 / 60;   // 默认 10 秒（自适应在线巡检
 // 的扩展生效；开发者模式加载的未打包扩展不受此限制，实测 1 秒可正常触发。
 const MIN_INTERVAL_MIN = 1 / 60;
 const MAX_INTERVAL_MIN = 60;
+// 已打包 / 商店安装的扩展会被浏览器强制的最小闹钟周期（30 秒）。
+// 未打包扩展可以低于它，但一旦被夹紧，周期比较必须能识别出来，否则会反复重建（见 isAlarmPeriodSatisfied）。
+const CLAMPED_MIN_INTERVAL_MIN = 0.5;
 
 // 门户探测失败时的退避参数：前 BACKOFF_GRACE_ATTEMPTS 次仍按掉线间隔快速重试
 // （校园网瞬断一般几秒到几十秒），之后指数退避并封顶 BACKOFF_MAX_MIN，
@@ -126,6 +129,12 @@ let lastPersistedStreak = -1;
 
 // 当前闹钟周期（分钟），用于判断是否需要重建定时器
 let lastAlarmPeriod = null;
+// 上次真正向浏览器请求过的闹钟周期（分钟）。用于区分「浏览器把 <30 秒周期夹紧」
+// 与「用户主动改了周期」—— 两者在浏览器回报的实际周期上可能完全一样。
+// 落盘到 storage.alarmRequestedPeriod，SW 重启后由 hydrateState 恢复。
+let lastRequestedAlarmPeriod = null;
+// 浏览器夹紧周期只在打包发布后出现，提示一次即可（避免每次唤醒都刷日志）
+let clampWarned = false;
 
 // 运行态恢复的共享 Promise（见 hydrateState）。缓存 Promise 而非布尔标志，
 // 是为了让并发调用者等待同一次恢复完成：布尔标志在 await 之前就被置位，
@@ -361,6 +370,9 @@ async function getSettings() {
   }
   if (!stored || typeof stored !== 'object') stored = {};
   const parsedOnlineSince = stored.onlineSince != null ? Number(stored.onlineSince) : NaN;
+  const parsedAlarmRequestedPeriod = stored.alarmRequestedPeriod != null
+    ? Number(stored.alarmRequestedPeriod)
+    : NaN;
   const s = {
     account: typeof stored.account === 'string' && stored.account ? stored.account : DEFAULT_SETTINGS.account,
     password: typeof stored.password === 'string' && stored.password ? stored.password : DEFAULT_SETTINGS.password,
@@ -387,6 +399,10 @@ async function getSettings() {
     connState: CONN_STATES.indexOf(stored.connState) !== -1 ? stored.connState : 'unknown',
     initialized: !!stored.initialized,
     onlineSince: Number.isFinite(parsedOnlineSince) && parsedOnlineSince > 0 ? parsedOnlineSince : null,
+    // 上次真正请求过的闹钟周期，用于区分「浏览器夹紧」与「用户改了周期」
+    alarmRequestedPeriod: Number.isFinite(parsedAlarmRequestedPeriod) && parsedAlarmRequestedPeriod > 0
+      ? parsedAlarmRequestedPeriod
+      : null,
     pingHistory: Array.isArray(stored.pingHistory) ? stored.pingHistory : [],
     // 只保留对象条目：storage 可能被手改 / 旧版本残留 / 其他扩展写入 null 等垃圾元素。
     // 这里不过滤的话，垃圾会被原样写回磁盘，且 UI 消费端（时间线 / 诊断报告）
@@ -421,6 +437,11 @@ function hydrateState() {
       unreachableStreak = Math.max(unreachableStreak, s.unreachableStreak);
       lastPersistedStreak = s.unreachableStreak;
       if (s.onlineSince) onlineSince = s.onlineSince;
+      // 恢复「上次请求过的闹钟周期」：SW 重启后模块变量归零，若不恢复，
+      // 冷启动会误判「周期变了」而重建闹钟（夹紧场景下等于每次唤醒都重建）。
+      if (lastRequestedAlarmPeriod === null && s.alarmRequestedPeriod !== null) {
+        lastRequestedAlarmPeriod = s.alarmRequestedPeriod;
+      }
       if (Array.isArray(s.pingHistory) && s.pingHistory.length && !pingHistory.length) {
         s.pingHistory.slice(-MAX_PING_HISTORY).forEach((v) => {
           if (typeof v === 'number' && Number.isFinite(v)) pingHistory.push(v);
@@ -1295,6 +1316,38 @@ async function autoLogin(trigger, manual) {
 // ---------------------------------------------------------------------------
 
 /**
+ * 判断现有闹钟周期是否已满足期望值。
+ *
+ * 不能直接用 1e-9 精确比较。浏览器会把小于 30 秒的周期夹紧到 30 秒
+ * （已打包 / 从商店安装的扩展强制如此；开发者模式加载的未打包扩展不受限）。
+ * 一旦被夹紧，「期望 1 秒 vs 实际 30 秒」永远不相等 —— 每次 Service Worker
+ * 唤醒都会重建一次闹钟：既让「周期没变就不重建」的优化静默失效，更严重的是
+ * 每次 create 都会重置计时起点，若有其他事件频繁唤醒 SW，闹钟会被无限推迟、
+ * 永远不触发。
+ *
+ * 难点：「期望 1 秒、实际 30 秒」既可能是浏览器夹紧，也可能是用户把周期从
+ * 1 秒改成了 30 秒 —— 只看两个数字无法区分。因此额外记录「上次真正请求过的
+ * 周期」（lastRequestedAlarmPeriod，跨 SW 重启持久化）：
+ *   - 实际值 ≈ 期望值                        -> 满足
+ *   - 已为同一周期请求过、实际却是夹紧后的值 -> 满足（浏览器不肯更快，别反复重建）
+ *   - 其余（含用户改了周期）                 -> 不满足，重建
+ *
+ * @param {number} actual 浏览器当前报告的实际周期（分钟），无闹钟时传 null
+ * @param {number} requested 本次期望的周期（分钟）
+ * @param {number|null} lastRequested 上次真正请求过的周期（分钟）
+ */
+function isAlarmPeriodSatisfied(actual, requested, lastRequested) {
+  if (!Number.isFinite(actual) || !Number.isFinite(requested)) return false;
+  const near = (a, b) => Math.abs(a - b) <= Math.max(1e-6, Math.abs(b) * 1e-3);
+  if (near(actual, requested)) return true;
+  // 只对「期望值本身会触发夹紧」的区间做容忍，且必须确认此前确实为这个周期请求过。
+  return requested < CLAMPED_MIN_INTERVAL_MIN &&
+    near(actual, CLAMPED_MIN_INTERVAL_MIN) &&
+    Number.isFinite(lastRequested) &&
+    near(lastRequested, requested);
+}
+
+/**
  * 按当前状态创建/更新定时闹钟。
  *
  * 间隔选择：
@@ -1335,28 +1388,55 @@ async function ensureAlarm() {
     }
 
     const existing = await chrome.alarms.get(ALARM_NAME);
-    // 周期没变就不重建，避免每次唤醒都重置计时器
-    if (existing && Math.abs((existing.periodInMinutes || 0) - period) < 1e-9) {
+    // 周期没变就不重建，避免每次唤醒都重置计时器。
+    // 比较必须容忍浏览器对 <30 秒周期的夹紧，否则会每次唤醒都重建（见 isAlarmPeriodSatisfied）。
+    if (existing && isAlarmPeriodSatisfied(existing.periodInMinutes, period, lastRequestedAlarmPeriod)) {
+      // 夹紧只在打包发布后出现，且会让「1 秒抢修」退化为 30 秒；每个 SW 生命周期提示一次即可。
+      if (!clampWarned && period < CLAMPED_MIN_INTERVAL_MIN &&
+          Math.abs((existing.periodInMinutes || 0) - period) > 1e-9) {
+        clampWarned = true;
+        console.log('[alarm] 浏览器已把巡检周期夹紧到 ' +
+          formatInterval(existing.periodInMinutes) + '（未打包扩展不受此限，打包发布后才会出现）');
+      }
       lastAlarmPeriod = period;
       return;
     }
     // create 对同名闹钟本身就是原子替换语义（官方文档明确），无需先 clear
     await chrome.alarms.create(ALARM_NAME, { delayInMinutes: period, periodInMinutes: period });
     lastAlarmPeriod = period;
+    // 记录「真正请求过的周期」并落盘：SW 重启后仍能据此区分「浏览器夹紧」与「用户改了周期」，
+    // 否则冷启动会误判成「周期变了」而重建一次。
+    if (lastRequestedAlarmPeriod !== period) {
+      lastRequestedAlarmPeriod = period;
+      await setState({ alarmRequestedPeriod: period });
+    }
     console.log('[alarm] 已设置每 ' + formatInterval(period) + ' 检查一次');
   } catch (e) {
     console.log('[alarm] 创建失败：' + (e && e.message ? e.message : String(e)));
   }
 }
 
-/** 首次安装：写入默认设置（仅此一次）。账号密码留空，绝不写入任何真实凭据。 */
+/**
+ * 首次安装 / 升级时补齐默认设置。
+ *
+ * 关键：只补齐**缺失**的键，绝不用整份 DEFAULT_SETTINGS 覆盖现有 storage。
+ * 早期实现直接 `set(DEFAULT_SETTINGS)`，一旦 storage 里没有 initialized 标记
+ * （用户手改、旧版本残留、或某次写入只落了部分键），就会把已保存的账号密码
+ * 整段清空，并把 manualLogout / authError 等运行态一并复位 —— 表现为用户
+ * 更新扩展后账号凭空消失，且自动登录在用户「已手动注销」的状态下悄悄恢复。
+ * 账号密码仍默认为空，不写入任何真实凭据。
+ */
 async function initDefaults() {
   try {
     const stored = await chrome.storage.local.get(null);
-    if (!stored || !stored.initialized) {
-      await chrome.storage.local.set(DEFAULT_SETTINGS);
-      console.log('[init] 已写入首次运行默认设置（账号密码为空，请在设置页填写）');
+    if (!stored || stored.initialized) return;
+    const patch = {};
+    for (const k of Object.keys(DEFAULT_SETTINGS)) {
+      if (stored[k] === undefined) patch[k] = DEFAULT_SETTINGS[k];
     }
+    patch.initialized = true;
+    await chrome.storage.local.set(patch);
+    console.log('[init] 已补齐首次运行缺失的默认设置（账号密码留空，请在设置页填写）');
   } catch (e) {
     // 忽略
   }

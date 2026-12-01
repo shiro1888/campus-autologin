@@ -5186,6 +5186,212 @@ const fs = require('fs'), vm = require('vm'), assert = require('assert');
         res = subprocess.run(["node", "-e", js], capture_output=True, text=True, encoding="utf-8", timeout=30)
         self.assertEqual(res.returncode, 0, f"Swarm 深度回归测试失败:\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}")
 
+    def test_content_fallback_prefers_authoritative_status_over_page_text(self):
+        """内容脚本 5 秒兜底：必须先看 chkstatus，再看页面文案。
+
+        门户登录页常在帮助/公告区静态出现「密码错误」「停机」「系统异常」等字样。
+        若 detectPageError() 排在 checkStatus() 之前且命中即 return，会出现两种后果：
+          1. 已经登录成功的会话被误报为「登录失败」；
+          2. 那句早退让 directLogin() 的同源兜底永远不执行，用户彻底失去兜底机会。
+
+        同时保留原有保护：确认**未在线**后，页面上的明确错误文案仍是
+        「不要盲目重试」的依据（避免连续失败认证把账号锁掉）。
+        """
+        import re
+
+        with open(os.path.join(EXT_DIR, "content.js"), "r", encoding="utf-8") as f:
+            content = f.read()
+
+        # 兜底块（5 秒后触发）内部：checkStatus 必须先于 detectPageError
+        fallback_start = content.find("兜底：5.0 秒后")
+        self.assertGreater(fallback_start, -1, "content.js 中未找到 5 秒兜底逻辑")
+        fallback = content[fallback_start:]
+
+        status_idx = fallback.find("await checkStatus()")
+        page_err_idx = fallback.find("if (detectPageError())")
+        self.assertGreater(status_idx, -1, "兜底块内缺少 checkStatus() 权威判定")
+        self.assertGreater(page_err_idx, -1, "兜底块内缺少 detectPageError() 保护（账号防锁）")
+        self.assertLess(
+            status_idx, page_err_idx,
+            "兜底块必须先用 checkStatus() 做权威判定，再参考页面文案；"
+            "反了会把成功登录误报为失败并跳过 directLogin 兜底"
+        )
+
+        # 页面文案判定只能出现一次（确认离线之后），不得在权威判定前再拦一道
+        self.assertEqual(
+            len(re.findall(r"if \(detectPageError\(\)\)", fallback)), 1,
+            "兜底块内应只有一处 detectPageError() 调用（位于 checkStatus 之后）"
+        )
+
+        # 兜底能力本身不能被删掉
+        self.assertIn("await directLogin(fresh.account", fallback,
+                      "兜底块必须保留 directLogin() 同源兜底登录")
+        self.assertIn("if (ok) {", fallback,
+                      "兜底块必须保留「已在线即刻成功返回」的分支")
+
+    def test_init_defaults_merges_instead_of_overwriting_credentials(self):
+        """首次安装/升级补默认值时必须只补缺失键，绝不能整体覆盖 storage。
+
+        早期实现 `set(DEFAULT_SETTINGS)` 会在 storage 缺少 initialized 标记时
+        （手改、旧版本残留、部分写入）把已保存的账号密码清空，并把 manualLogout
+        复位 —— 用户更新扩展后凭据凭空消失、自动登录悄悄恢复。
+        """
+        import subprocess
+
+        bg_path = os.path.join(EXT_DIR, "background.js")
+        js = f"""
+const fs = require('fs'), vm = require('vm'), assert = require('assert');
+
+function run(bgSrc, store) {{
+  const sets = [];
+  const chrome = {{
+    runtime: {{ lastError: null, getManifest: () => ({{ version: '1.0.0' }}),
+      onInstalled: {{ addListener() {{}} }}, onStartup: {{ addListener() {{}} }},
+      onMessage: {{ addListener() {{}} }} }},
+    storage: {{
+      local: {{
+        get: (k, cb) => {{ const o = Object.assign({{}}, store); if (cb) {{ cb(o); return; }} return Promise.resolve(o); }},
+        set: (o, cb) => {{ sets.push(Object.keys(o)); Object.assign(store, o);
+          if (cb) {{ cb(); return; }} return Promise.resolve(); }}
+      }},
+      onChanged: {{ addListener() {{}} }}
+    }},
+    alarms: {{ get: async () => null, create: async () => {{}}, onAlarm: {{ addListener() {{}} }} }},
+    action: {{ setBadgeText: async () => {{}}, setBadgeBackgroundColor: async () => {{}} }},
+    webNavigation: {{ onCommitted: {{ addListener() {{}} }}, onErrorOccurred: {{ addListener() {{}} }} }},
+    commands: {{ onCommand: {{ addListener() {{}} }} }}
+  }};
+  const sb = {{ console: {{ log() {{}} }}, chrome, fetch: async () => {{ throw new Error('x'); }},
+    setTimeout, clearTimeout, setInterval, clearInterval,
+    AbortController, TextDecoder, URLSearchParams, Uint8Array, Number, String, Date,
+    Math, JSON, Object, Array, Promise, Error, RegExp, parseInt, parseFloat, isNaN }};
+  sb.self = sb;
+  vm.createContext(sb);
+  vm.runInContext(bgSrc, sb);
+  return {{ sb, store, sets }};
+}}
+
+// 1) 已有凭据但缺 initialized：不得清空
+{{
+  const env = run(fs.readFileSync({bg_path!r}, 'utf8'),
+    {{ account: '13812345678', password: 'pw', isp: '2', manualLogout: true }});
+  env.sb.initDefaults().then(() => {{
+    assert.strictEqual(env.store.account, '13812345678', 'initDefaults 不得清空已保存的账号');
+    assert.strictEqual(env.store.password, 'pw', 'initDefaults 不得清空已保存的密码');
+    assert.strictEqual(env.store.isp, '2', 'initDefaults 不得覆盖用户已选的运营商');
+    assert.strictEqual(env.store.manualLogout, true, 'initDefaults 不得复位手动注销标记');
+    assert.strictEqual(env.store.initialized, true, 'initDefaults 必须补上 initialized');
+    assert.strictEqual(env.store.adaptive, true, 'initDefaults 必须补齐缺失的默认键');
+  }});
+}}
+
+// 2) 全新安装：仍写入完整默认值（账号留空）
+{{
+  const env = run(fs.readFileSync({bg_path!r}, 'utf8'), {{}});
+  env.sb.initDefaults().then(() => {{
+    assert.strictEqual(env.store.account, '', '全新安装账号必须为空');
+    assert.strictEqual(env.store.initialized, true);
+    assert.strictEqual(env.store.isp, '1');
+    assert.strictEqual(env.store.contentAutoFill, true);
+    assert.strictEqual(typeof env.store.intervalMin, 'number');
+    assert.strictEqual(typeof env.store.offlineIntervalMin, 'number');
+  }});
+}}
+"""
+        res = subprocess.run(["node", "-e", js], capture_output=True, text=True, encoding="utf-8", timeout=30)
+        self.assertEqual(res.returncode, 0,
+                         f"initDefaults 合并语义回归失败:\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}")
+
+    def test_alarm_period_tolerates_browser_clamping(self):
+        """闹钟周期比较必须容忍浏览器对 <30 秒周期的夹紧。
+
+        已打包 / 商店安装的扩展会被强制最小 30 秒。若用 1e-9 精确比较，
+        「期望 1 秒 vs 实际 30 秒」永不相等，每次 Service Worker 唤醒都会重建
+        闹钟：既让「周期没变就不重建」的优化失效，又因每次 create 都重置计时
+        起点，使实际巡检比配置更晚。
+        """
+        import subprocess
+
+        bg_path = os.path.join(EXT_DIR, "background.js")
+        js = f"""
+const fs = require('fs'), vm = require('vm'), assert = require('assert');
+const src = fs.readFileSync({bg_path!r}, 'utf8');
+
+const store = {{ account: '13812345678', password: 'pw', initialized: true, adaptive: true,
+  intervalMin: 10 / 60, offlineIntervalMin: 1 / 60, manualLogout: false,
+  authError: false, connState: 'offline' }};
+const alarms = new Map();
+const chrome = {{
+  runtime: {{ lastError: null, getManifest: () => ({{ version: '1.0.0' }}),
+    onInstalled: {{ addListener() {{}} }}, onStartup: {{ addListener() {{}} }},
+    onMessage: {{ addListener() {{}} }} }},
+  storage: {{
+    local: {{
+      get: (k, cb) => {{ const o = Object.assign({{}}, store); if (cb) {{ cb(o); return; }} return Promise.resolve(o); }},
+      set: (o, cb) => {{ Object.assign(store, o); if (cb) {{ cb(); return; }} return Promise.resolve(); }}
+    }},
+    onChanged: {{ addListener() {{}} }}
+  }},
+  alarms: {{
+    get: (n) => Promise.resolve(alarms.get(n)),
+    create: (n, i) => {{ alarms.set(n, {{ name: n, periodInMinutes: i.periodInMinutes }}); return Promise.resolve(); }},
+    onAlarm: {{ addListener() {{}} }}
+  }},
+  action: {{ setBadgeText: async () => {{}}, setBadgeBackgroundColor: async () => {{}} }},
+  webNavigation: {{ onCommitted: {{ addListener() {{}} }}, onErrorOccurred: {{ addListener() {{}} }} }},
+  commands: {{ onCommand: {{ addListener() {{}} }} }}
+}};
+const sb = {{ console: {{ log() {{}} }}, chrome, fetch: async () => {{ throw new Error('x'); }},
+  setTimeout, clearTimeout, setInterval, clearInterval,
+  AbortController, TextDecoder, URLSearchParams, Uint8Array, Number, String, Date,
+  Math, JSON, Object, Array, Promise, Error, RegExp, parseInt, parseFloat, isNaN }};
+sb.self = sb;
+vm.createContext(sb);
+vm.runInContext(src, sb);
+
+(async () => {{
+  const f = sb.isAlarmPeriodSatisfied;
+  const ONE_S = 1 / 60;
+  // 精确相等
+  assert.strictEqual(f(ONE_S, ONE_S, ONE_S), true, '精确相等应满足');
+  assert.strictEqual(f(0.5, 0.5, 0.5), true, '30 秒档位应满足');
+  // 夹紧容忍只在此前确实请求过同一周期时成立
+  assert.strictEqual(f(0.5, ONE_S, ONE_S), true, '已请求 1 秒却被夹到 30 秒 -> 视为满足，不得反复重建');
+  assert.strictEqual(f(0.5, ONE_S, null), false, '从未请求过该周期 -> 不满足，应重建一次');
+  // 用户把周期从 1 秒改成 30 秒：即使实际也是 0.5，也必须重建（lastRequested 不匹配）
+  assert.strictEqual(f(0.5, 0.5 - 1e-12, ONE_S), true, '数值上等价 0.5 时按精确相等处理');
+  assert.strictEqual(f(0.5, 1 / 60, 1 / 30), false, '上次请求的是别的周期 -> 不满足');
+  // 无关周期
+  assert.strictEqual(f(1, ONE_S, ONE_S), false, '无关周期不应满足');
+  assert.strictEqual(f(NaN, 1, 1), false, 'NaN 不应满足');
+
+  // ensureAlarm：首次请求 1 秒
+  await sb.ensureAlarm();
+  assert.ok(Math.abs(alarms.get('campus-auto-login').periodInMinutes - ONE_S) < 1e-9,
+    '首次应请求 1 秒周期');
+  assert.ok(Math.abs((store.alarmRequestedPeriod || 0) - ONE_S) < 1e-9,
+    '必须把请求过的周期落盘，供 SW 重启后判断');
+
+  // 浏览器夹紧到 30 秒后：不得反复重建
+  alarms.set('campus-auto-login', {{ name: 'campus-auto-login', periodInMinutes: 0.5 }});
+  await sb.ensureAlarm();
+  assert.ok(Math.abs(alarms.get('campus-auto-login').periodInMinutes - 0.5) < 1e-9,
+    '被浏览器夹紧后不应重建闹钟（否则闹钟计时会被无限重置）');
+  await sb.ensureAlarm();
+  assert.ok(Math.abs(alarms.get('campus-auto-login').periodInMinutes - 0.5) < 1e-9,
+    '连续多次唤醒仍不得重建');
+
+  // 周期真实变化（降频到 intervalMin=10 秒）时必须重建
+  store.authError = true;
+  await sb.ensureAlarm();
+  assert.ok(Math.abs(alarms.get('campus-auto-login').periodInMinutes - 10 / 60) < 1e-9,
+    '降频后必须重建为常规间隔');
+}})().catch((e) => {{ console.error(e); process.exit(1); }});
+"""
+        res = subprocess.run(["node", "-e", js], capture_output=True, text=True, encoding="utf-8", timeout=30)
+        self.assertEqual(res.returncode, 0,
+                         f"闹钟周期夹紧容错回归失败:\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}")
+
 
 if __name__ == "__main__":
     unittest.main()
