@@ -5271,32 +5271,48 @@ function run(bgSrc, store) {{
   return {{ sb, store, sets }};
 }}
 
-// 1) 已有凭据但缺 initialized：不得清空
-{{
-  const env = run(fs.readFileSync({bg_path!r}, 'utf8'),
-    {{ account: '13812345678', password: 'pw', isp: '2', manualLogout: true }});
-  env.sb.initDefaults().then(() => {{
+;(async () => {{
+  // 1) 已有凭据但缺 initialized：不得清空
+  {{
+    const env = run(fs.readFileSync({bg_path!r}, 'utf8'),
+      {{ account: '13812345678', password: 'pw', isp: '2', manualLogout: true }});
+    await env.sb.initDefaults();
     assert.strictEqual(env.store.account, '13812345678', 'initDefaults 不得清空已保存的账号');
     assert.strictEqual(env.store.password, 'pw', 'initDefaults 不得清空已保存的密码');
     assert.strictEqual(env.store.isp, '2', 'initDefaults 不得覆盖用户已选的运营商');
     assert.strictEqual(env.store.manualLogout, true, 'initDefaults 不得复位手动注销标记');
     assert.strictEqual(env.store.initialized, true, 'initDefaults 必须补上 initialized');
     assert.strictEqual(env.store.adaptive, true, 'initDefaults 必须补齐缺失的默认键');
-  }});
-}}
+  }}
 
-// 2) 全新安装：仍写入完整默认值（账号留空）
-{{
-  const env = run(fs.readFileSync({bg_path!r}, 'utf8'), {{}});
-  env.sb.initDefaults().then(() => {{
+  // 2) 全新安装：仍写入完整默认值（账号留空）
+  {{
+    const env = run(fs.readFileSync({bg_path!r}, 'utf8'), {{}});
+    await env.sb.initDefaults();
     assert.strictEqual(env.store.account, '', '全新安装账号必须为空');
     assert.strictEqual(env.store.initialized, true);
     assert.strictEqual(env.store.isp, '1');
     assert.strictEqual(env.store.contentAutoFill, true);
     assert.strictEqual(typeof env.store.intervalMin, 'number');
     assert.strictEqual(typeof env.store.offlineIntervalMin, 'number');
-  }});
-}}
+  }}
+
+  // 3) 已初始化：不得再写盘
+  {{
+    const env = run(fs.readFileSync({bg_path!r}, 'utf8'), {{ account: 'a', password: 'b', initialized: true }});
+    await env.sb.initDefaults();
+    assert.strictEqual(env.sets.length, 0, '已初始化时不应再写 storage');
+  }}
+
+  // 4) 存储层异常返回 null 时仍应完成初始化（不得静默跳过）
+  {{
+    const env = run(fs.readFileSync({bg_path!r}, 'utf8'), {{}});
+    env.sb.chrome.storage.local.get = (k, cb) => {{ if (cb) {{ cb(null); return; }} return Promise.resolve(null); }};
+    await env.sb.initDefaults();
+    assert.strictEqual(env.store.initialized, true, 'get 返回 null 时仍须补齐默认值');
+    assert.strictEqual(env.store.isp, '1');
+  }}
+}})().catch((e) => {{ console.error(e); process.exit(1); }});
 """
         res = subprocess.run(["node", "-e", js], capture_output=True, text=True, encoding="utf-8", timeout=30)
         self.assertEqual(res.returncode, 0,

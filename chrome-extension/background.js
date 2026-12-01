@@ -1428,8 +1428,9 @@ async function ensureAlarm() {
  */
 async function initDefaults() {
   try {
-    const stored = await chrome.storage.local.get(null);
-    if (!stored || stored.initialized) return;
+    // get(null) 正常返回对象；仍做兜底，避免存储层异常返回 null 时直接跳过初始化。
+    const stored = (await chrome.storage.local.get(null)) || {};
+    if (stored.initialized) return;
     const patch = {};
     for (const k of Object.keys(DEFAULT_SETTINGS)) {
       if (stored[k] === undefined) patch[k] = DEFAULT_SETTINGS[k];
