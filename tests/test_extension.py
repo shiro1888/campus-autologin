@@ -5319,12 +5319,13 @@ function run(bgSrc, store) {{
                          f"initDefaults 合并语义回归失败:\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}")
 
     def test_alarm_period_tolerates_browser_clamping(self):
-        """闹钟周期比较必须容忍浏览器对 <30 秒周期的夹紧。
+        """闹钟周期比较必须容忍浏览器对过短周期的夹紧。
 
-        已打包 / 商店安装的扩展会被强制最小 30 秒。若用 1e-9 精确比较，
-        「期望 1 秒 vs 实际 30 秒」永不相等，每次 Service Worker 唤醒都会重建
-        闹钟：既让「周期没变就不重建」的优化失效，又因每次 create 都重置计时
-        起点，使实际巡检比配置更晚。
+        已打包 / 商店安装的扩展会被强制最小周期：Chrome 120+ 为 30 秒，
+        Chrome 111-119 为 1 分钟（manifest 的 minimum_chrome_version 为 111）。
+        若用 1e-9 精确比较，「期望 1 秒 vs 实际 30 秒/1 分钟」永不相等，每次
+        Service Worker 唤醒都会重建闹钟：既让「周期没变就不重建」的优化失效，
+        又因每次 create 都重置计时起点，使实际巡检比配置更晚。
         """
         import subprocess
 
@@ -5373,12 +5374,15 @@ vm.runInContext(src, sb);
   assert.strictEqual(f(0.5, 0.5, 0.5), true, '30 秒档位应满足');
   // 夹紧容忍只在此前确实请求过同一周期时成立
   assert.strictEqual(f(0.5, ONE_S, ONE_S), true, '已请求 1 秒却被夹到 30 秒 -> 视为满足，不得反复重建');
+  assert.strictEqual(f(1, ONE_S, ONE_S), true, '旧版 Chrome 把 1 秒夹到 1 分钟 -> 同样视为满足');
+  assert.strictEqual(f(1, 0.5, 0.5), true, '30 秒预设被旧版 Chrome 夹到 1 分钟 -> 视为满足');
   assert.strictEqual(f(0.5, ONE_S, null), false, '从未请求过该周期 -> 不满足，应重建一次');
   // 用户把周期从 1 秒改成 30 秒：即使实际也是 0.5，也必须重建（lastRequested 不匹配）
   assert.strictEqual(f(0.5, 0.5 - 1e-12, ONE_S), true, '数值上等价 0.5 时按精确相等处理');
   assert.strictEqual(f(0.5, 1 / 60, 1 / 30), false, '上次请求的是别的周期 -> 不满足');
-  // 无关周期
-  assert.strictEqual(f(1, ONE_S, ONE_S), false, '无关周期不应满足');
+  // 实际值不可能比请求值更短；也不能无限容忍 1 分钟以上的「周期」
+  assert.strictEqual(f(0.2, 0.3, 0.3), false, '实际周期短于请求值不可能是夹紧，必须重建');
+  assert.strictEqual(f(2, ONE_S, ONE_S), false, '超过最长夹紧值（1 分钟）不应视为满足');
   assert.strictEqual(f(NaN, 1, 1), false, 'NaN 不应满足');
 
   // ensureAlarm：首次请求 1 秒
@@ -5396,6 +5400,12 @@ vm.runInContext(src, sb);
   await sb.ensureAlarm();
   assert.ok(Math.abs(alarms.get('campus-auto-login').periodInMinutes - 0.5) < 1e-9,
     '连续多次唤醒仍不得重建');
+
+  // 旧版 Chrome（111-119）打包扩展会夹到 1 分钟：同样不得反复重建
+  alarms.set('campus-auto-login', {{ name: 'campus-auto-login', periodInMinutes: 1 }});
+  await sb.ensureAlarm();
+  assert.ok(Math.abs(alarms.get('campus-auto-login').periodInMinutes - 1) < 1e-9,
+    '被旧版 Chrome 夹紧到 1 分钟时不得重建');
 
   // 周期真实变化（降频到 intervalMin=10 秒）时必须重建
   store.authError = true;

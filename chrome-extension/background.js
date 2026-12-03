@@ -25,9 +25,14 @@ const DEFAULT_INTERVAL_MIN = 10 / 60;   // 默认 10 秒（自适应在线巡检
 // 的扩展生效；开发者模式加载的未打包扩展不受此限制，实测 1 秒可正常触发。
 const MIN_INTERVAL_MIN = 1 / 60;
 const MAX_INTERVAL_MIN = 60;
-// 已打包 / 商店安装的扩展会被浏览器强制的最小闹钟周期（30 秒）。
-// 未打包扩展可以低于它，但一旦被夹紧，周期比较必须能识别出来，否则会反复重建（见 isAlarmPeriodSatisfied）。
-const CLAMPED_MIN_INTERVAL_MIN = 0.5;
+// 已打包 / 商店安装的扩展会被浏览器强制的最小闹钟周期：
+//   Chrome 120+    -> 30 秒
+//   Chrome 111-119 -> 1 分钟（manifest 的 minimum_chrome_version 是 111）
+// 未打包扩展不受此限，但一旦被夹紧，周期比较必须能识别出来，否则每次唤醒都会重建
+// 闹钟（create 会重置计时起点，其他事件频繁唤醒时可能让巡检被无限推迟）。
+// 这里取所有受支持浏览器可能出现的最长夹紧值（1 分钟），配合 requested /
+// lastRequested 一起判定，见 isAlarmPeriodSatisfied。
+const MAX_CLAMPED_PERIOD_MIN = 1;
 
 // 门户探测失败时的退避参数：前 BACKOFF_GRACE_ATTEMPTS 次仍按掉线间隔快速重试
 // （校园网瞬断一般几秒到几十秒），之后指数退避并封顶 BACKOFF_MAX_MIN，
@@ -1318,19 +1323,21 @@ async function autoLogin(trigger, manual) {
 /**
  * 判断现有闹钟周期是否已满足期望值。
  *
- * 不能直接用 1e-9 精确比较。浏览器会把小于 30 秒的周期夹紧到 30 秒
- * （已打包 / 从商店安装的扩展强制如此；开发者模式加载的未打包扩展不受限）。
- * 一旦被夹紧，「期望 1 秒 vs 实际 30 秒」永远不相等 —— 每次 Service Worker
+ * 不能直接用 1e-9 精确比较。浏览器会把过短周期夹紧：
+ *   Chrome 120+     夹到 30 秒
+ *   Chrome 111–119  夹到 1 分钟
+ * （仅对已打包 / 商店安装的扩展生效；开发者模式加载的未打包扩展不受限。）
+ * 一旦被夹紧，「期望 1 秒 vs 实际 1 分钟」永远不相等 —— 每次 Service Worker
  * 唤醒都会重建一次闹钟：既让「周期没变就不重建」的优化静默失效，更严重的是
  * 每次 create 都会重置计时起点，若有其他事件频繁唤醒 SW，闹钟会被无限推迟、
  * 永远不触发。
  *
- * 难点：「期望 1 秒、实际 30 秒」既可能是浏览器夹紧，也可能是用户把周期从
- * 1 秒改成了 30 秒 —— 只看两个数字无法区分。因此额外记录「上次真正请求过的
+ * 难点：「期望 1 秒、实际 30 秒/1 分钟」既可能是浏览器夹紧，也可能是用户把周期
+ * 改成了 30 秒/1 分钟 —— 只看两个数字无法区分。因此额外记录「上次真正请求过的
  * 周期」（lastRequestedAlarmPeriod，跨 SW 重启持久化）：
- *   - 实际值 ≈ 期望值                        -> 满足
- *   - 已为同一周期请求过、实际却是夹紧后的值 -> 满足（浏览器不肯更快，别反复重建）
- *   - 其余（含用户改了周期）                 -> 不满足，重建
+ *   - 实际值 ≈ 期望值                              -> 满足
+ *   - 已为同一周期请求过，实际值在 [期望值, 1 分钟] -> 满足（浏览器不肯更快，别反复重建）
+ *   - 其余（含用户改了周期）                       -> 不满足，重建
  *
  * @param {number} actual 浏览器当前报告的实际周期（分钟），无闹钟时传 null
  * @param {number} requested 本次期望的周期（分钟）
@@ -1340,11 +1347,13 @@ function isAlarmPeriodSatisfied(actual, requested, lastRequested) {
   if (!Number.isFinite(actual) || !Number.isFinite(requested)) return false;
   const near = (a, b) => Math.abs(a - b) <= Math.max(1e-6, Math.abs(b) * 1e-3);
   if (near(actual, requested)) return true;
-  // 只对「期望值本身会触发夹紧」的区间做容忍，且必须确认此前确实为这个周期请求过。
-  return requested < CLAMPED_MIN_INTERVAL_MIN &&
-    near(actual, CLAMPED_MIN_INTERVAL_MIN) &&
+  // 夹紧只可能把周期变长，且不会超过 1 分钟；同时必须确认此前确实为这个周期请求过。
+  // 不校验「实际值 >= 请求值」的话，用户把周期改大时会被误判为夹紧而不重建。
+  return requested < MAX_CLAMPED_PERIOD_MIN &&
     Number.isFinite(lastRequested) &&
-    near(lastRequested, requested);
+    near(lastRequested, requested) &&
+    actual >= requested - 1e-9 &&
+    actual <= MAX_CLAMPED_PERIOD_MIN + 1e-6;
 }
 
 /**
@@ -1389,14 +1398,15 @@ async function ensureAlarm() {
 
     const existing = await chrome.alarms.get(ALARM_NAME);
     // 周期没变就不重建，避免每次唤醒都重置计时器。
-    // 比较必须容忍浏览器对 <30 秒周期的夹紧，否则会每次唤醒都重建（见 isAlarmPeriodSatisfied）。
+    // 比较必须容忍浏览器对过短周期的夹紧（30 秒 / 1 分钟），否则会每次唤醒都重建
+    // （见 isAlarmPeriodSatisfied）。
     if (existing && isAlarmPeriodSatisfied(existing.periodInMinutes, period, lastRequestedAlarmPeriod)) {
-      // 夹紧只在打包发布后出现，且会让「1 秒抢修」退化为 30 秒；每个 SW 生命周期提示一次即可。
-      if (!clampWarned && period < CLAMPED_MIN_INTERVAL_MIN &&
+      // 夹紧只在打包发布后出现，且会让「1 秒抢修」退化为 30 秒 / 1 分钟；每个 SW 生命周期提示一次即可。
+      if (!clampWarned && period < MAX_CLAMPED_PERIOD_MIN &&
           Math.abs((existing.periodInMinutes || 0) - period) > 1e-9) {
         clampWarned = true;
         console.log('[alarm] 浏览器已把巡检周期夹紧到 ' +
-          formatInterval(existing.periodInMinutes) + '（未打包扩展不受此限，打包发布后才会出现）');
+          formatInterval(existing.periodInMinutes) + '（打包扩展的最小周期限制；未打包扩展不受此限）');
       }
       lastAlarmPeriod = period;
       return;
