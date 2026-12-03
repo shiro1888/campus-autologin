@@ -111,6 +111,27 @@ const setMsg = (text, kind, autoDismissMs = 3200, isStoredReplay = false) => {
   popupToast.show(text, kind, autoDismissMs);
 };
 
+/**
+ * 判断 storage.lastResult 是否已经过时。
+ *
+ * lastResult 是后台「最近一次结果」，可能来自几小时前甚至几天前。弹窗每次打开
+ * 都会读取它并重放 Toast；若不加时间窗，用户会反复看到同一条陈旧错误
+ * （且错误 Toast 会占用底部浮层）。这里只允许最近 5 分钟内的结果重放。
+ * 时间格式为后台 nowText() 产出的 "YYYY-MM-DD HH:mm:ss"；旧版本可能只有
+ * "HH:mm:ss" 或非法值，这类无法判断年龄的结果一律不重放，宁可少提示。
+ */
+function isStaleLastResult(r) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2}):(\d{2})/
+    .exec(String((r && r.time) || ''));
+  if (!m) return true;
+  const t = new Date(
+    Number(m[1]), Number(m[2]) - 1, Number(m[3]),
+    Number(m[4]), Number(m[5]), Number(m[6])
+  ).getTime();
+  if (!Number.isFinite(t)) return true;
+  return Date.now() - t > 5 * 60 * 1000;
+}
+
 function dismissMsgBox() {
   const box = $('msgBox');
   if (!box || !box.classList.contains('show')) return false;
@@ -239,7 +260,11 @@ function flushRefreshCompleters(res) {
   if (!refreshCompleters.length) return;
   const list = refreshCompleters;
   refreshCompleters = [];
-  list.forEach((fn) => fn(res));
+  // 逐个隔离异常：某个页面的 onComplete（例如按钮已被移除）抛错时，
+  // 不能让后面的等待者永远收不到回调、按钮一直停在 loading 态。
+  list.forEach((fn) => {
+    try { fn(res); } catch (e) { /* 忽略单个回调异常 */ }
+  });
 }
 
 /** 刷新面板状态 */
@@ -293,6 +318,7 @@ function refresh(onComplete, opts = {}) {
         showStoredToast &&
         rMsg &&
         (!r.ok || rMsg.indexOf('无需登录') === -1) &&
+        !isStaleLastResult(r) &&
         storedKey !== dismissedStoredMsgKey &&
         Date.now() >= userToastExpiresAt
       ) {
@@ -371,9 +397,19 @@ function refresh(onComplete, opts = {}) {
         triggerStatusRipple();
       }
       lastPopupOnlineState = true;
-      setStatus('已在线 · 认证通过', '', 'on');
-      $('btnLogin').classList.add('online-mode');
-      $('btnLoginText').textContent = '刷新状态';
+      if (paused) {
+        // 注销后门户会话仍在（logoutResidualOnline），或暂停期间用户自行登录：
+        // 会话确实在线，但自动登录处于暂停态。此时按钮必须是「恢复登录」而不是
+        // 「刷新状态」—— 后者只会重新拉状态，永远无法清除 manualLogout，
+        // 用户在弹窗里会陷入「显示在线却无法恢复自动重连」的死角。
+        setStatus('已在线 · 自动登录暂停', '当前会话仍在线；点「恢复登录」可恢复自动重连', 'on', '已暂停');
+        $('btnLogin').classList.remove('online-mode');
+        $('btnLoginText').textContent = '恢复登录';
+      } else {
+        setStatus('已在线 · 认证通过', '', 'on');
+        $('btnLogin').classList.add('online-mode');
+        $('btnLoginText').textContent = '刷新状态';
+      }
       $('btnLogout').disabled = false;
 
       const ip = [rawData.v4ip, rawData.ss5].find((v) => v && v !== '0.0.0.0') || '';

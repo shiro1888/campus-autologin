@@ -327,27 +327,63 @@
     }
   }
 
-  /** 找到登录按钮 */
+  /** 元素是否可见（用于排除门户隐藏 f0 表单里的同名字段） */
+  function isElementVisible(el) {
+    if (!el) return false;
+    if (String(el.type || '').toLowerCase() === 'hidden') return false;
+    if (el.hidden) return false;
+    // display:none / visibility:hidden 的元素没有布局盒
+    if (typeof el.getClientRects === 'function') {
+      const rects = el.getClientRects();
+      if (rects && rects.length === 0) return false;
+    }
+    // 部分环境（测试/旧浏览器）不实现 getClientRects，退回尺寸判断；
+    // 两者都没有时按可见处理，避免把正常控件误判为隐藏。
+    if (typeof el.offsetWidth === 'number' && typeof el.offsetHeight === 'number' &&
+        el.offsetWidth === 0 && el.offsetHeight === 0) {
+      return false;
+    }
+    return true;
+  }
+
+  /** 在匹配选择器的元素中取第一个可见项 */
+  function queryVisible(selector) {
+    const list = document.querySelectorAll(selector);
+    for (let i = 0; i < list.length; i++) {
+      if (isElementVisible(list[i])) return list[i];
+    }
+    return null;
+  }
+
+  /** 找到可见的登录按钮 */
   function findLoginButton() {
-    return (
-      document.querySelector('input[name="0MKKey"]') ||
-      document.querySelector('button[name="0MKKey"]') ||
-      document.querySelector('input[type="submit"]') ||
-      document.querySelector('button[name="authentication"]')
-    );
+    // Dr.COM 模板常把 f0 表单做成隐藏（含 <input type=hidden name="0MKKey">），
+    // 可见按钮在 f1 表单里。直接 querySelector('input[name="0MKKey"]') 会命中
+    // 隐藏项，click() 不会触发提交，却会让调用方误以为已提交。
+    const candidates = [
+      'input[type="button"][name="0MKKey"]',
+      'input[type="submit"][name="0MKKey"]',
+      'button[name="0MKKey"]',
+      'input[type="submit"]',
+      'button[name="authentication"]',
+      'input[type="button"][onclick]'
+    ];
+    for (let i = 0; i < candidates.length; i++) {
+      const el = queryVisible(candidates[i]);
+      if (el) return el;
+    }
+    return null;
   }
 
   /**
    * 尝试填写并提交。
-   * @returns {boolean} 是否成功找到表单并提交
+   * @returns {boolean} 是否成功找到可见表单并提交
    */
   function fillAndSubmit(account, password, isp) {
-    const userEl = document.querySelector('input[name="DDDDD"]:not([type="hidden"])') ||
-      document.querySelector('form[name="f0"] input[name="DDDDD"]') ||
-      document.querySelector('input[name="DDDDD"]');
-    const passEl = document.querySelector('input[name="upass"]:not([type="hidden"])') ||
-      document.querySelector('form[name="f0"] input[name="upass"]') ||
-      document.querySelector('input[name="upass"]');
+    // 只操作可见表单：隐藏 f0 里的同名字段是页面模板用来拼参数的，
+    // 填它不会让用户看到，也不能通过点击隐藏按钮提交。
+    const userEl = queryVisible('input[name="DDDDD"]');
+    const passEl = queryVisible('input[name="upass"]');
 
     if (!userEl || !passEl) return false;
 
@@ -384,8 +420,10 @@
   function waitForForm(cb) {
     const started = Date.now();
     (function poll() {
-      const hasUser = document.querySelector('input[name="DDDDD"]');
-      const hasPass = document.querySelector('input[name="upass"]');
+      // 必须确认「可见」表单与「可见」按钮都就绪：Dr.COM 模板里的隐藏 f0
+      // 同样包含 DDDDD / upass / 0MKKey，仅按选择器存在性判断会过早命中隐藏表单。
+      const hasUser = queryVisible('input[name="DDDDD"]');
+      const hasPass = queryVisible('input[name="upass"]');
       if (hasUser && hasPass && findLoginButton()) {
         cb(true);
         return;
@@ -579,9 +617,17 @@
         }
         const token = res.token;
         let released = false;
+        let heartbeat = null;
+        function stopHeartbeat() {
+          if (heartbeat) {
+            clearInterval(heartbeat);
+            heartbeat = null;
+          }
+        }
         function release() {
           if (released) return;
           released = true;
+          stopHeartbeat();
           window.removeEventListener('pagehide', release);
           window.removeEventListener('beforeunload', release);
           try {
@@ -599,6 +645,17 @@
         // 后台「令牌 + 40s 租期」仍是强杀/消息丢失时的最终兜底，二者缺一不可。
         window.addEventListener('pagehide', release);
         window.addEventListener('beforeunload', release);
+
+        // 每 10 秒续租：SW 可能在认证流程中途被回收，session storage 里的锁
+        // 需要新的 SW 实例通过 renewAuthLock 重新拿到并延长租期，否则旧标签
+        // 还在提交时另一个标签就能抢锁。
+        heartbeat = setInterval(function () {
+          try {
+            chrome.runtime.sendMessage({ type: 'renewAuthLock', token: token }, function () {
+              void chrome.runtime.lastError;
+            });
+          } catch (e) {}
+        }, 10000);
 
         let p;
         try {
@@ -755,13 +812,24 @@
                   }
                   const r = await directLogin(fresh.account, fresh.password, fresh.isp);
                   if (settled) return;
-                  const displayMsg = r.ok ? '登录成功（兜底请求）' : (
+                  // directLogin 在途期间用户可能已在弹窗点注销：成功后也必须复查
+                  // manualLogout，不能把会话重新拉在线后还显示成功并继续自动重连。
+                  const afterLogin = await getSettings();
+                  if (settled) return;
+                  if (afterLogin.paused) {
+                    hideHud();
+                    report({ ok: true, online: true, message: '登录成功，但自动登录已暂停' });
+                    return;
+                  }
+                  // 门户/明文 HTTP 响应可能回显 upass=...；HUD 直接展示 r.msg 会泄露密码。
+                  // report() 已脱敏，这里在 showHud 前也统一脱敏（双出口一致）。
+                  const displayMsg = redactCredentials(r.ok ? '登录成功（兜底请求）' : (
                     !r.msg ? '登录失败：认证被拒绝' : (
                       r.msg.indexOf('登录失败') === 0 || r.msg.indexOf('当前时段') === 0 || r.msg.indexOf('认证失败') === 0
                         ? r.msg
                         : ('登录失败：' + r.msg)
                     )
-                  );
+                  ));
                   if (r.ok) {
                     showHud('校园网认证成功！已在线', 'success');
                   } else {

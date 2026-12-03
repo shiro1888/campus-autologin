@@ -177,11 +177,18 @@ function updateTopology(res) {
     if (linkAuth) linkAuth.className = 'topo-link on';
   } else {
     setTopoState('wait');
-    if (authVal) authVal.textContent = res.manualLogout ? '已暂停' : '待认证';
+    // 强制门户（unparseable）与普通「待认证」区分开：否则同一页面会同时出现
+    //「未识别的网络」和「待认证」，误导用户去改密码。
+    const unparseable = !!res.unparseable;
+    if (authVal) authVal.textContent = res.manualLogout ? '已暂停' : (unparseable ? '未识别' : '待认证');
     if (authChip) authChip.className = 'topo-chip-badge wait';
-    if (internetVal) internetVal.textContent = '局域网受限';
-    setTooltip(internetNode, '外网未放行 · 点击立即登录');
-    setTelemetryAria(internetNode, '广域互联网受限待认证，点击立即登录');
+    if (internetVal) internetVal.textContent = unparseable ? '非认证网络' : '局域网受限';
+    setTooltip(internetNode, unparseable
+      ? '门户返回非认证数据 · 点击刷新连通状态'
+      : '外网未放行 · 点击立即登录');
+    setTelemetryAria(internetNode, unparseable
+      ? '门户返回非认证数据，点击刷新连通状态'
+      : '广域互联网受限待认证，点击立即登录');
     if (linkAuth) linkAuth.className = 'topo-link wait';
   }
 }
@@ -259,6 +266,10 @@ function load() {
 
     pickClosest('intervalMin', s.intervalMin === undefined ? DEFAULTS.intervalMin : s.intervalMin);
     pickClosest('offlineIntervalMin', s.offlineIntervalMin === undefined ? DEFAULTS.offlineIntervalMin : s.offlineIntervalMin);
+    // 记录已落盘的档位值，供局部保存失败时回滚控件（避免 UI 显示新值、存储仍是旧值）。
+    if ($('intervalMin')) $('intervalMin').dataset.savedValue = $('intervalMin').value;
+    if ($('offlineIntervalMin')) $('offlineIntervalMin').dataset.savedValue = $('offlineIntervalMin').value;
+    if ($('isp')) $('isp').dataset.savedValue = $('isp').value;
 
     $('adaptive').checked = s.adaptive !== false;
     $('autoOnStartup').checked = s.autoOnStartup !== false;
@@ -523,7 +534,8 @@ function refreshStatus(cb) {
       logoutConfirmBtn.reset();
       healthMeter.render(null);
       updateTopology(null);
-      if (cb) cb();
+      // 明确告知调用方「本次刷新失败」，否则按钮回调仍会弹「状态已更新」的假成功。
+      if (cb) cb(false);
       return;
     }
 
@@ -590,7 +602,9 @@ function refreshStatus(cb) {
       }
       if (logoAv) logoAv.className = 'logo-beacon on';
       if (portalDot) portalDot.className = 'portal-dot on';
-      textEl.textContent = '已在线 ✓';
+      // 会话在线但自动登录被暂停（注销后残留会话 / 暂停期间自行登录）时，
+      // 不能只显示「已在线 ✓」——否则用户看不到暂停态，会以为自动重连仍在工作。
+      textEl.textContent = res.manualLogout ? '已在线 · 自动登录暂停' : '已在线 ✓';
     } else {
       lastOnlineState = false;
       durationTicker.stop();
@@ -601,7 +615,11 @@ function refreshStatus(cb) {
       }
       if (logoAv) logoAv.className = 'logo-beacon wait';
       if (portalDot) portalDot.className = 'portal-dot on';
-      textEl.textContent = res.manualLogout ? '已手动注销 · 自动登录暂停' : '未登录';
+      // 三种「未在线」要分开表达：手动注销暂停 / 强制门户或认证页变更 / 普通未登录。
+      // 统一写成「未登录」会让用户误以为是密码问题，实际可能是酒店/机场的强制门户。
+      textEl.textContent = res.manualLogout
+        ? '已手动注销 · 自动登录暂停'
+        : (res.unparseable ? '未识别的网络' : '未登录');
     }
 
     const logoutBtn = $('btnLogoutNow');
@@ -615,7 +633,7 @@ function refreshStatus(cb) {
     if (currentSectionKey === 'overview') {
       triggerTelemetryFade();
     }
-    if (cb) cb();
+    if (cb) cb(true);
   });
 }
 
@@ -655,6 +673,15 @@ function setDirtyState(dirty) {
   }
 }
 
+/** 保存失败时把底部同步胶囊改为明确错误态，避免仍显示「已实时同步」 */
+function markSyncFailed() {
+  const syncPill = $('dockSyncStatus');
+  if (syncPill) {
+    syncPill.classList.add('dirty');
+    syncPill.textContent = '⚠ 设置未保存，请重试';
+  }
+}
+
 /**
  * 保存当前表单到 chrome.storage 并通知后台刷新定时器。
  *
@@ -671,6 +698,7 @@ function save(cb) {
   const payload = Object.assign({}, data, { authError: false });
   chrome.storage.local.set(payload, () => {
     if (chrome.runtime && chrome.runtime.lastError) {
+      markSyncFailed();
       showToast('保存配置失败，请重试', 'err');
       if (cb) cb(false);
       return;
@@ -691,6 +719,7 @@ function savePartialSetting(patch, cb) {
   const payload = Object.assign({}, patch, { initialized: true });
   chrome.storage.local.set(payload, () => {
     if (chrome.runtime && chrome.runtime.lastError) {
+      markSyncFailed();
       showToast('保存设置失败，请重试', 'err');
       if (cb) cb(false);
       return;
@@ -995,8 +1024,9 @@ document.addEventListener('keydown', (e) => {
 
 // --- 顶部快捷：测试连接/检测状态 ---
 $('btnCheckStatus').addEventListener('click', () => {
-  refreshStatus(() => {
-    showToast('网络与认证状态已更新', 'info');
+  refreshStatus((ok) => {
+    showToast(ok ? '网络与认证状态已更新' : '后台未响应，状态未更新',
+      ok ? 'info' : 'err');
   });
 });
 
@@ -1098,12 +1128,17 @@ bindInteractiveNode($('topoNodeClient'), () => {
   if (ip && ip !== '—' && ip !== '正在获取…' && ip !== '未获取到') {
     $('cardStatIp')?.click();
   } else {
-    refreshStatus(() => showToast('已刷新终端节点状态', 'info'));
+    refreshStatus((ok) => showToast(ok ? '已刷新终端节点状态' : '后台未响应，无法刷新终端状态',
+      ok ? 'info' : 'err'));
   }
 });
 
 bindInteractiveNode($('topoNodeGateway'), () => {
-  refreshStatus(() => {
+  refreshStatus((ok) => {
+    if (!ok) {
+      showToast('后台未响应，无法探测网关', 'err');
+      return;
+    }
     const pingText = $('stPing')?.textContent || '—';
     showToast(`已完成网关探测 · 当前延迟 ${pingText}`, 'info');
   });
@@ -1111,7 +1146,8 @@ bindInteractiveNode($('topoNodeGateway'), () => {
 
 bindInteractiveNode($('topoNodeInternet'), () => {
   if ($('statusWidget')?.classList.contains('hero-on')) {
-    refreshStatus(() => showToast('外网链路畅通 · 状态已同步', 'ok'));
+    refreshStatus((ok) => showToast(ok ? '外网链路畅通 · 状态已同步' : '后台未响应，无法刷新外网状态',
+      ok ? 'ok' : 'err'));
   } else {
     $('btnLoginNow')?.click();
   }
@@ -1147,8 +1183,11 @@ $('btnCopyDiagnostic')?.addEventListener('click', () => {
 });
 
 $('btnClearLogs')?.addEventListener('click', () => {
-  chrome.runtime.sendMessage({ type: 'clearLogs' }, () => {
-    void chrome.runtime.lastError;
+  chrome.runtime.sendMessage({ type: 'clearLogs' }, (res) => {
+    if (chrome.runtime.lastError || !res || res.ok !== true) {
+      showToast('清空失败：后台未响应或存储写入出错', 'err');
+      return;
+    }
     activityTimeline.render([]);
     showToast('已清空历史事件流记录', 'info');
   });
@@ -1281,7 +1320,9 @@ if ($('btnImportConfig') && $('importFileInput')) {
     };
     reader.onload = (evt) => {
       try {
-        const text = evt.target.result;
+        // Windows 记事本等编辑器可能把 UTF-8 备份存成带 BOM 的形式；
+        // JSON.parse 不接受前导 U+FEFF，会误报「文件格式错误」。这里先剥掉 BOM。
+        const text = String(evt.target.result || '').replace(/^\uFEFF/, '');
         const data = JSON.parse(text);
         if (!data || typeof data !== 'object' || Array.isArray(data)) {
           throw new Error('无效的 JSON 配置文件（根节点必须为对象）');
@@ -1403,18 +1444,26 @@ $('password')?.addEventListener('input', () => clearFieldError('password'));
   const el = $(id);
   if (el) {
     el.addEventListener('change', () => {
+      const prevChecked = !el.checked;
       savePartialSetting({ [id]: !!el.checked }, (ok) => {
         if (ok) showToast('设置已自动保存。', 'ok');
+        else el.checked = prevChecked;   // 落盘失败：恢复开关到保存前的状态
       });
     });
   }
 });
 
 $('adaptive')?.addEventListener('change', () => {
+  const prevChecked = !$('adaptive').checked;
   syncOfflineRow();
   updatePolicySummaryPill();
   savePartialSetting({ adaptive: !!$('adaptive').checked }, (ok) => {
-    if (!ok) return;
+    if (!ok) {
+      $('adaptive').checked = prevChecked;
+      syncOfflineRow();
+      updatePolicySummaryPill();
+      return;
+    }
     showToast($('adaptive').checked
       ? `已启用自适应重连加速（掉线重试：${fmt($('offlineIntervalMin').value)}）`
       : '已关闭自适应加速，统一使用常规间隔。', 'ok');
@@ -1428,9 +1477,17 @@ $('adaptive')?.addEventListener('change', () => {
     el.addEventListener('change', () => {
       const parsed = parseFloat(el.value);
       const val = Number.isFinite(parsed) ? parsed : DEFAULTS[id];
+      const prevValue = el.dataset.savedValue;
       updatePolicySummaryPill();
       savePartialSetting({ [id]: val }, (ok) => {
-        if (ok) showToast('参数已自动保存并生效。', 'ok');
+        if (ok) {
+          el.dataset.savedValue = el.value;
+          showToast('参数已自动保存并生效。', 'ok');
+        } else if (prevValue !== undefined) {
+          el.value = prevValue;
+          syncCustomSelect(el);
+          updatePolicySummaryPill();
+        }
       });
     });
   }
@@ -1440,7 +1497,14 @@ $('isp')?.addEventListener('change', () => {
   syncIspQuickPills();
   // 切换运营商后与弹窗保持一致，清除凭据降频标记以恢复正常重试节奏
   savePartialSetting({ isp: $('isp').value, authError: false }, (ok) => {
-    if (ok) showToast('运营商已保存并生效。', 'ok');
+    if (ok) {
+      if ($('isp')) $('isp').dataset.savedValue = $('isp').value;
+      showToast('运营商已保存并生效。', 'ok');
+    } else if ($('isp') && $('isp').dataset.savedValue !== undefined) {
+      $('isp').value = $('isp').dataset.savedValue;
+      syncCustomSelect('isp');
+      syncIspQuickPills();
+    }
   });
 });
 
@@ -1498,4 +1562,10 @@ window.addEventListener('pagehide', () => {
   if (statusPoller && statusPoller.destroy) statusPoller.destroy();
 });
 
-
+// pagehide 会销毁组件与监听器；若页面从 BFCache 恢复（persisted=true），
+// 这些组件不会自动重建，防窥/时间轴/轮询会静默失效。直接重载是最稳妥的恢复方式。
+window.addEventListener('pageshow', (e) => {
+  if (e && e.persisted) {
+    window.location.reload();
+  }
+});

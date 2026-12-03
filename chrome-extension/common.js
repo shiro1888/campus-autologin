@@ -445,7 +445,9 @@ function createFlowMeter(cfg = {}) {
         if (wrapEl) wrapEl.setAttribute('aria-label', breakdown);
 
         if (dlBarEl && ulBarEl && wrapEl) {
-          const barDlPct = Math.max(6, Math.min(94, exactDlPct));
+          // 展示精确比例：纯上传/纯下载时必须是 0/100，不能用 6/94 夹逼，
+          // 否则 tooltip/aria 的「下载 0%」会和视觉上的 6% 自相矛盾。
+          const barDlPct = Math.max(0, Math.min(100, exactDlPct));
           const barUlPct = 100 - barDlPct;
           dlBarEl.style.width = barDlPct + '%';
           ulBarEl.style.width = barUlPct + '%';
@@ -1285,11 +1287,15 @@ function createToastManager(options = {}) {
       if (singleIconEl) {
         singleIconEl.innerHTML = getStatusIconSvg(safeKind, 13);
       }
-      if (duration && safeKind !== 'err') {
+      // 错误提示也必须有自动消失时间：Popup 的 msg-box 是绝对定位在底部的浮层，
+      // 曾经 err 永不自动关闭，会永久遮挡页脚链接与操作区；用户只能手动点击关闭。
+      // 错误保留更久（至少 8 秒）给用户阅读，但不允许永久占据 UI。
+      const effectiveDuration = safeKind === 'err' ? Math.max(duration || 0, 8000) : duration;
+      if (effectiveDuration) {
         singleTimer = setTimeout(() => {
           singleTimer = null;
           singleMsgBox.className = 'msg-box';
-        }, duration);
+        }, effectiveDuration);
       }
       return;
     }
@@ -1421,15 +1427,33 @@ function createNetworkHealthMeter(options = {}) {
     }
 
     if (!res.online) {
-      // score 与展示文案必须同源：此前 score 返回 45/55、text 却硬编码「50%」，
-      // 两个字段自相矛盾 —— 一旦有消费方改用 score 渲染，就会出现「评分 55、文案 50%」的分裂。
-      const score = res.manualLogout ? 45 : 55;
-      const stateText = res.manualLogout ? '已暂停' : '待认证';
+      // 暂停态优先：用户手动注销后即使门户返回非认证数据，也应显示「已暂停」。
+      if (res.manualLogout) {
+        return {
+          score: 45,
+          grade: 'wait',
+          title: '已暂停',
+          text: '健康度 45% · 已暂停',
+          desc: '已手动注销，自动登录暂停中'
+        };
+      }
+      // 强制门户 / 认证页变更：门户可达但返回的不是认证数据。它不是「待认证」，
+      // 统一显示为未识别网络，避免用户误以为是账号密码问题。
+      if (res.unparseable) {
+        return {
+          score: 45,
+          grade: 'wait',
+          title: '未识别网络',
+          text: '健康度 45% · 未识别网络',
+          desc: '门户返回非认证数据（可能处于酒店/机场等强制登录网络）'
+        };
+      }
+      const score = 55;
       return {
         score,
         grade: 'wait',
-        title: stateText,
-        text: `健康度 ${score}% · ${stateText}`,
+        title: '待认证',
+        text: `健康度 ${score}% · 待认证`,
         desc: '已连接局域网网关，互联网访问受限'
       };
     }

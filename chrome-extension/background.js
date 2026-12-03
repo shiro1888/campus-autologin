@@ -20,6 +20,9 @@ const URL_LOGIN = PORTAL_ORIGIN + '/drcom/login';
 const JS_VERSION = '4.1.3';
 
 const ALARM_NAME = 'campus-auto-login';
+// 内容脚本认证锁的持久化键（chrome.storage.session）。SW 可被回收，仅靠模块变量
+// + setTimeout 无法跨回收保持互斥；session storage 可跨 SW 重启（浏览器重启清空）。
+const CONTENT_LOCK_KEY = 'contentAuthLock';
 const DEFAULT_INTERVAL_MIN = 10 / 60;   // 默认 10 秒（自适应在线巡检，掉线自动切至 1 秒抢修）
 // 下限 1 秒。注意：Chrome 官方文档说 alarms 最快 30 秒，但那只对「已打包/商店安装」
 // 的扩展生效；开发者模式加载的未打包扩展不受此限制，实测 1 秒可正常触发。
@@ -122,6 +125,76 @@ let authStateEpoch = 0;        // 注销/重置/状态重置纪元，防止陈�
 let stateGen = 0;              // eventLogs / 状态落盘代数，防止 settingsChanged 用旧快照覆盖新日志
 let contentLockTimer = null;
 let contentLockToken = null;   // 内容脚本认证锁的持有令牌，释放时须校验
+
+/**
+ * 持久化内容脚本认证锁到 chrome.storage.session。
+ *
+ * MV3 的 SW 空闲约 30 秒会被回收，模块变量与 setTimeout 一起消失；若只靠内存，
+ * SW 回收后另一个标签可以立刻抢锁，而旧标签可能还在提交认证，导致并发认证把
+ * 刚建立的会话顶掉。session storage 跨 SW 重启保留（浏览器重启才清空），
+ * 配合 wall-clock expiresAt 可在新 SW 实例中恢复互斥。
+ */
+function persistContentLock(token, expiresAt) {
+  const session = chrome.storage && chrome.storage.session;
+  if (!session || typeof session.set !== 'function') return Promise.resolve();
+  try {
+    return Promise.resolve(session.set({ [CONTENT_LOCK_KEY]: { token: token, expiresAt: expiresAt } }))
+      .catch(() => {});
+  } catch (e) {
+    return Promise.resolve();
+  }
+}
+
+function clearPersistedContentLock() {
+  const session = chrome.storage && chrome.storage.session;
+  if (!session || typeof session.remove !== 'function') return Promise.resolve();
+  try {
+    return Promise.resolve(session.remove(CONTENT_LOCK_KEY)).catch(() => {});
+  } catch (e) {
+    return Promise.resolve();
+  }
+}
+
+/** 安排租期到期释放；ttlMs 为剩余毫秒（可为 0） */
+function scheduleContentLockRelease(token, ttlMs) {
+  if (contentLockTimer) clearTimeout(contentLockTimer);
+  contentLockTimer = setTimeout(() => {
+    if (activeAuthOp === 'content' && contentLockToken === token) {
+      activeAuthOp = null;
+      running = false;
+      contentLockToken = null;
+      contentLockTimer = null;
+      void clearPersistedContentLock();
+    }
+  }, Math.max(0, ttlMs));
+}
+
+/** 从 session storage 恢复尚未过期的内容脚本锁到内存（SW 冷启动后调用） */
+async function restoreContentLock() {
+  if (activeAuthOp === 'content' && contentLockToken) return true;
+  const session = chrome.storage && chrome.storage.session;
+  if (!session || typeof session.get !== 'function') return false;
+  try {
+    const data = await session.get(CONTENT_LOCK_KEY);
+    const lock = data && data[CONTENT_LOCK_KEY];
+    if (!lock || !lock.token || !Number.isFinite(Number(lock.expiresAt))) {
+      if (lock) await clearPersistedContentLock();
+      return false;
+    }
+    const remaining = Number(lock.expiresAt) - Date.now();
+    if (remaining <= 0) {
+      await clearPersistedContentLock();
+      return false;
+    }
+    activeAuthOp = 'content';
+    running = true;
+    contentLockToken = lock.token;
+    scheduleContentLockRelease(lock.token, remaining);
+    return true;
+  } catch (e) {
+    return false;
+  }
+}
 
 // 连接状态机与退避计数（详见 updateConnState 注释）
 let connState = 'unknown';
@@ -423,8 +496,10 @@ async function getSettings() {
 async function setState(patch) {
   try {
     await chrome.storage.local.set(patch);
+    return true;
   } catch (e) {
-    // 忽略
+    // 返回 false 让关键路径（如清空日志）能够如实告知失败，而不是假装成功。
+    return false;
   }
 }
 
@@ -658,7 +733,14 @@ async function checkStatus() {
       message: bad || '门户返回数据无法解析（可能认证页已变更）'
     };
   }
-  const online = Number(data.result) === 1;
+  // 「该 IP 已经在线」是门户对 chkstatus 的一种正常回应（部分 AC 在会话已建立时
+  // 返回 result=0 + msga，而不是 result=1）。它是权威的在线证据，必须识别，
+  // 否则登录接口返回该提示后，二次验证会把它改判成失败并每秒重试。
+  const statusReason = [data.msga, data.msg]
+    .filter((v) => v != null && String(v).trim() !== '')
+    .join(' ');
+  const online = Number(data.result) === 1 ||
+    /(?:ip\s*has\s*been\s*online|该\s*IP\s*已经在线)/i.test(statusReason);
   return { reachable: true, online: online, raw: data, pingMs: pingMs, pingHistory: getPingHistory(),
            message: online ? '当前已在线' : '当前未登录' };
 }
@@ -868,6 +950,10 @@ async function doLogout() {
       if (hasReusableLogoutResult()) {
         return lastLogoutResult;
       }
+      // 还没真正发出注销请求：会话可能仍在线（尤其占用者是 content 页面认证，
+      // 它可能在 3 秒等待期后成功提交）。标记残留会话，避免下一轮巡检看到
+      // paused + online + 无残留标记就误判为「用户自行重登」而静默恢复守护。
+      await setState({ manualLogout: true, logoutResidualOnline: true });
       // 已落盘 manualLogout=true，立即把闹钟降回常规间隔（尤其当占用者是 content 时它不会调用 ensureAlarm）
       await ensureAlarm();
       return fail(`当前正在进行${activeAuthOp === 'content' ? '页面认证' : '网络操作'}，已暂停自动登录；该操作结束后不会自动重连`, false);
@@ -896,6 +982,10 @@ async function _doLogoutInternal(opts) {
     if (canRevertPause) {
       authStateEpoch += 1;
       await setState({ manualLogout: false, logoutResidualOnline: false });
+    } else {
+      // 已处于暂停态且尚未发出注销请求：会话可能仍在线，先按「残留」处理，
+      // 等下一次明确看到 offline 再清除，避免并发认证成功后被自动解除暂停。
+      await setState({ manualLogout: true, logoutResidualOnline: true });
     }
     await updateConnState(st);
     const res = fail('网络连接失败，请检查 Wi-Fi 或网线', false);
@@ -910,6 +1000,8 @@ async function _doLogoutInternal(opts) {
     if (canRevertPause) {
       authStateEpoch += 1;
       await setState({ manualLogout: false, logoutResidualOnline: false });
+    } else {
+      await setState({ manualLogout: true, logoutResidualOnline: true });
     }
     await updateConnState(st);
     const res = fail('门户返回的不是认证数据，无法执行注销（可能处于强制登录网络）', false);
@@ -967,7 +1059,9 @@ async function _doLogoutInternal(opts) {
     connState = 'unreachable';
     unreachableStreak = 0;
     lastPersistedStreak = 0;
-    await setState({ manualLogout: true, logoutResidualOnline: false, connState: 'unreachable', unreachableStreak: 0, onlineSince: null });
+    // 已发出注销但无法确认结果：保留「残留会话」标记，直到明确看到 offline，
+    // 否则若会话其实还在线，下一轮巡检会误判为自行重登并解除暂停。
+    await setState({ manualLogout: true, logoutResidualOnline: true, connState: 'unreachable', unreachableStreak: 0, onlineSince: null });
     const res = fail('注销请求已提交，但当前网关不可达，无法确认是否成功下线', false);
     res.state = 'unknown';
     await saveResult(res, '手动注销');
@@ -983,7 +1077,7 @@ async function _doLogoutInternal(opts) {
     connState = 'unparseable';
     unreachableStreak = 0;
     lastPersistedStreak = 0;
-    await setState({ manualLogout: true, logoutResidualOnline: false, connState: 'unparseable', unreachableStreak: 0, onlineSince: null });
+    await setState({ manualLogout: true, logoutResidualOnline: true, connState: 'unparseable', unreachableStreak: 0, onlineSince: null });
     const res = fail('注销请求已提交，但无法确认是否成功下线（门户返回非认证数据）', false);
     res.state = 'unknown';
     await saveResult(res, '手动注销');
@@ -1103,6 +1197,9 @@ async function updateConnState(st) {
  */
 async function autoLogin(trigger, manual) {
   const tag = trigger ? '[' + trigger + '] ' : '';
+  // SW 冷启动后模块变量归零：先从 session storage 恢复可能仍在租期内的内容脚本锁，
+  // 否则会误判为空闲并和仍在提交认证的标签并发。
+  await restoreContentLock();
   if (running || activeAuthOp || logoutClaiming) {
     return { ok: false, online: false, skipped: true, message: '正在处理认证中，已跳过本次请求', time: nowText() };
   }
@@ -1597,6 +1694,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     // 附带 manualLogout, running 与 onlineSince 状态，让 popup 与内容脚本一次拿全，避免并发竞态
     const reqEpoch = authStateEpoch;
     hydrateState()
+      .then(() => restoreContentLock())
       .then(() => Promise.all([checkStatus(), getSettings()]))
       .then(async ([st, initialSettings]) => {
         // 探测期间若发生过认证状态切换（登录/注销/重置），重读设置以避免返回陈旧 manualLogout
@@ -1671,7 +1769,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       .then(() => enqueueLogWrite(async () => {
         stateGen += 1;
         eventLogs = [];
-        await setState({ eventLogs: [] });
+        const ok = await setState({ eventLogs: [] });
+        if (!ok) throw new Error('storage write failed');
       }))
       .then(() => sendResponse({ ok: true }))
       .catch(() => sendResponse({ ok: false }));
@@ -1679,60 +1778,71 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   }
 
   if (msg.type === 'acquireAuthLock') {
-    if (activeAuthOp || running || logoutClaiming) {
-      sendResponse({ ok: false, busy: true, reason: activeAuthOp || (logoutClaiming ? 'logout' : 'running') });
-    } else {
+    // 先恢复 session storage 中可能存在的锁（SW 冷启动场景），再判断是否繁忙。
+    restoreContentLock().then(() => {
+      if (activeAuthOp || running || logoutClaiming) {
+        sendResponse({ ok: false, busy: true, reason: activeAuthOp || (logoutClaiming ? 'logout' : 'running') });
+        return;
+      }
       activeAuthOp = 'content';
       running = true;
       // 为每次获取颁发唯一令牌，释放时必须携带，防止第一个标签结束后误释放第二个标签的锁。
       const token = 'lock-' + Date.now() + '-' + Math.random().toString(36).slice(2);
       contentLockToken = token;
-      if (contentLockTimer) clearTimeout(contentLockTimer);
       // 租期需覆盖完整内容脚本流程：拿到锁后的最坏链路是
       // 复查 chkstatus 8s + 5s 表单兜底等待 + 复查 chkstatus 8s + directLogin 8s ≈ 29s，
       // 此前租期 30s 只剩 1 秒余量，门户响应偏慢时租约会中途到期、锁被清掉，
       // 另一个门户标签就能抢锁并发认证（正是本锁要防的事）。放宽到 40s 留足余量，
       // 又不至于在孤儿标签（中途被关闭）时过久阻塞后台自动重连。
-      //
-      // 关于 MV3 休眠：SW 空闲约 30s 会被终止，模块级变量（activeAuthOp /
-      // contentLockToken / 本定时器）随之丢失，超时的 setTimeout 也不会触发。
-      // 实测正常流程中相邻两条消息之间最长只隔约 8s（content 脚本每次
-      // checkStatus/directLogin 都有 8s 上限），远低于 30s，故租期在正常链路里
-      // 不会因休眠而失效；它真正兜底的是「标签被强杀后不再发 releaseAuthLock」。
-      // 反过来，若 SW 真的休眠了，锁状态一并清空、release 变成无害的 no-op，
-      // 也不会产生死锁 —— 这是可接受的退化方向。
-      contentLockTimer = setTimeout(() => {
-        if (activeAuthOp === 'content' && contentLockToken === token) {
-          activeAuthOp = null;
-          running = false;
-          contentLockToken = null;
-          contentLockTimer = null;   // 定时器已自然到期，清引用
-        }
-      }, 40000);
-      sendResponse({ ok: true, token: token });
-    }
+      // 内容脚本每 10s 发 renewAuthLock 续租，抵消 SW 回收导致的定时器丢失。
+      const expiresAt = Date.now() + 40000;
+      scheduleContentLockRelease(token, 40000);
+      // 先落 session storage 再回包：若 SW 在回包后立刻被回收，另一标签仍能读到锁。
+      persistContentLock(token, expiresAt).finally(() => sendResponse({ ok: true, token: token }));
+    });
+    return true;
+  }
+
+  if (msg.type === 'renewAuthLock') {
+    restoreContentLock().then(() => {
+      if (activeAuthOp === 'content' && msg.token && msg.token === contentLockToken) {
+        const expiresAt = Date.now() + 40000;
+        scheduleContentLockRelease(contentLockToken, 40000);
+        persistContentLock(contentLockToken, expiresAt);
+        sendResponse({ ok: true });
+      } else {
+        sendResponse({ ok: false });
+      }
+    });
     return true;
   }
 
   if (msg.type === 'releaseAuthLock') {
-    // 只有持有当前令牌的一方才能释放；无令牌的旧版消息一律忽略，
-    // 避免扩展 reload 后残留的旧标签页误清新实例的锁。
-    if (activeAuthOp === 'content' && msg.token && msg.token === contentLockToken) {
-      activeAuthOp = null;
-      running = false;
-      contentLockToken = null;
-      if (contentLockTimer) {
-        clearTimeout(contentLockTimer);
-        contentLockTimer = null;   // 一并清引用，避免留下已失效的句柄
+    restoreContentLock().then(() => {
+      // 只有持有当前令牌的一方才能释放；无令牌的旧版消息一律忽略，
+      // 避免扩展 reload 后残留的旧标签页误清新实例的锁。
+      if (activeAuthOp === 'content' && msg.token && msg.token === contentLockToken) {
+        activeAuthOp = null;
+        running = false;
+        contentLockToken = null;
+        if (contentLockTimer) {
+          clearTimeout(contentLockTimer);
+          contentLockTimer = null;   // 一并清引用，避免留下已失效的句柄
+        }
+        void clearPersistedContentLock();
       }
-    }
-    sendResponse({ ok: true });
+      sendResponse({ ok: true });
+    });
     return true;
   }
 
   // 内容脚本上报的填写/登录结果，仅记录，不重复登录
   if (msg.type === 'contentResult') {
     const r = msg.result || {};
+    // 页面认证成功会改变真实会话状态；推进 authStateEpoch 使注销结果缓存立即失效。
+    // 否则「注销成功 → 3 秒内页面 directLogin 又把会话拉回在线 → 再点注销」可能
+    // 复用旧的成功结果而不发请求，界面显示已注销但实际仍在线。
+    if (r.ok || r.online) authStateEpoch += 1;
     saveResult({
       ok: !!r.ok,
       state: r.state || (r.ok ? 'success' : (r.online ? 'success' : 'fail')),
@@ -1762,4 +1872,3 @@ if (chrome.commands && chrome.commands.onCommand) {
     }
   });
 }
-

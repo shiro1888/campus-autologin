@@ -3263,7 +3263,15 @@ async function runFallbackCase(mode) {
       addEventListener() {},
       createElement: (tag) => mkNode(String(tag || 'DIV').toUpperCase(), ''),
       getElementById: (id) => hudMap[id] || null,
-      querySelectorAll: () => [],
+      querySelectorAll(sel) {
+        // content.js 现在用 querySelectorAll + 可见性筛选（排除隐藏 f0 表单）。
+        // 测试夹具按选择器返回对应可见控件，模拟真实页面的可见表单。
+        if (sel.indexOf('DDDDD') !== -1) return [userInput];
+        if (sel.indexOf('upass') !== -1) return [passInput];
+        if (sel.indexOf('0MKKey') !== -1) return [submitBtn];
+        if (sel.indexOf('input[type="submit"]') !== -1) return [submitBtn];
+        return [];
+      },
       querySelector(sel) {
         if (sel.indexOf('DDDDD') !== -1) return userInput;
         if (sel.indexOf('upass') !== -1) return passInput;
@@ -5417,6 +5425,131 @@ vm.runInContext(src, sb);
         res = subprocess.run(["node", "-e", js], capture_output=True, text=True, encoding="utf-8", timeout=30)
         self.assertEqual(res.returncode, 0,
                          f"闹钟周期夹紧容错回归失败:\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}")
+
+
+    def test_paused_online_recovery_and_import_bom_guard(self):
+        """暂停态在线时必须可恢复，导入需容忍 UTF-8 BOM。
+
+        1) 注销后门户会话仍在（logoutResidualOnline）或暂停期间用户自行登录时，
+           background 会同时返回 online=true / manualLogout=true。此时 popup 若
+           仍走普通在线分支，按钮会变成「刷新状态」——点击只重新拉状态，永远不会
+           清除 manualLogout，用户在弹窗里无法恢复自动重连，与 README 承诺矛盾。
+        2) Windows 记事本等编辑器可能把导出的 JSON 备份存成带 BOM 的 UTF-8；
+           JSON.parse 不接受前导 U+FEFF，会误报文件格式错误。
+        """
+        with open(os.path.join(EXT_DIR, "popup.js"), "r", encoding="utf-8") as f:
+            popup = f.read()
+        with open(os.path.join(EXT_DIR, "options.js"), "r", encoding="utf-8") as f:
+            options = f.read()
+
+        # popup：online 分支必须区分暂停态
+        self.assertIn("if (paused) {", popup,
+                      "popup 在线分支未区分 manualLogout 暂停态")
+        self.assertIn("已在线 · 自动登录暂停", popup,
+                      "popup 暂停态在线文案缺失")
+        self.assertIn("$('btnLoginText').textContent = '恢复登录';", popup,
+                      "popup 暂停态在线时按钮必须为「恢复登录」")
+        # 暂停分支必须先移除 online-mode，否则点击仍走「刷新状态」分支
+        pause_block_start = popup.find("if (paused) {")
+        pause_block_end = popup.find("} else {", pause_block_start)
+        self.assertGreater(pause_block_end, pause_block_start, "未找到 paused 分支结构")
+        pause_block = popup[pause_block_start:pause_block_end]
+        self.assertIn("classList.remove('online-mode')", pause_block,
+                      "暂停态在线必须移除 online-mode，否则按钮点击不会发起登录")
+
+        # options：在线但暂停时必须显示暂停态
+        self.assertIn("res.manualLogout ? '已在线 · 自动登录暂停' : '已在线 ✓'", options,
+                      "设置页在线分支未显示自动登录暂停态")
+        # options：未在线时要区分「暂停 / 强制门户 / 普通未登录」，不能一律显示未登录
+        self.assertIn("res.unparseable ? '未识别的网络' : '未登录'", options,
+                      "设置页未区分强制门户（unparseable）与普通未登录")
+
+        # import：必须剥掉 UTF-8 BOM
+        self.assertIn("replace(/^\\uFEFF/, '')", options,
+                      "导入配置未剥离 UTF-8 BOM，记事本保存的备份会解析失败")
+
+        # flushRefreshCompleters 必须逐个隔离异常，避免单个回调卡住其他等待者
+        self.assertIn("try { fn(res); } catch (e)", popup,
+                      "refresh 回调未做异常隔离，单个回调抛错会让其他按钮一直 loading")
+
+    def test_failure_feedback_and_visible_form_invariants(self):
+        """失败反馈、错误 Toast、可见表单与状态无障碍的回归守卫。
+
+        覆盖本轮审计发现的几类「静默假成功 / 误操作」问题：
+        1. 清空日志失败必须报错，不能无条件清空 UI；
+        2. 状态刷新失败时按钮回调必须收到 ok=false，不能弹「已更新」；
+        3. 错误 Toast 必须有自动消失时间（不能永久挡住页脚）；
+        4. 旧 lastResult 不能每次打开弹窗都重放；
+        5. 注销按钮初始必须 disabled，避免状态未知时误触暂停；
+        6. 状态文案必须是 live region，读屏用户能感知断网/暂停；
+        7. 流量条 0/100 不能夹成 6/94；
+        8. content 必须排除隐藏 f0 表单的同名控件，选择可见登录按钮。
+        """
+        with open(os.path.join(EXT_DIR, "options.js"), "r", encoding="utf-8") as f:
+            options = f.read()
+        with open(os.path.join(EXT_DIR, "popup.js"), "r", encoding="utf-8") as f:
+            popup = f.read()
+        with open(os.path.join(EXT_DIR, "common.js"), "r", encoding="utf-8") as f:
+            common = f.read()
+        with open(os.path.join(EXT_DIR, "content.js"), "r", encoding="utf-8") as f:
+            content = f.read()
+        with open(os.path.join(EXT_DIR, "popup.html"), "r", encoding="utf-8") as f:
+            popup_html = f.read()
+        with open(os.path.join(EXT_DIR, "options.html"), "r", encoding="utf-8") as f:
+            options_html = f.read()
+        with open(os.path.join(EXT_DIR, "background.js"), "r", encoding="utf-8") as f:
+            background = f.read()
+
+        # 1. 清空日志失败反馈
+        self.assertIn("res.ok !== true", options,
+                      "清空日志未检查后台 res.ok，失败仍会清空 UI 并报成功")
+        self.assertIn("清空失败", options, "清空日志失败缺少错误提示")
+
+        # 2. refreshStatus 失败回调
+        self.assertIn("refreshStatus((ok) =>", options,
+                      "refreshStatus 调用方未接收成功/失败状态")
+        self.assertIn("后台未响应，状态未更新", options,
+                      "状态刷新失败仍弹成功提示")
+
+        # 3. 错误 Toast 自动消失
+        self.assertIn("Math.max(duration || 0, 8000)", common,
+                      "错误 Toast 没有自动消失兜底，会永久遮挡页脚")
+
+        # 4. 旧 lastResult 不重放
+        self.assertIn("isStaleLastResult(r)", popup,
+                      "popup 未过滤陈旧的 lastResult，重复打开会重放旧错误")
+
+        # 5. 注销按钮初始禁用
+        self.assertRegex(popup_html, r'id="btnLogout"[^>]*disabled',
+                         "popup 注销按钮初始未禁用")
+        self.assertRegex(options_html, r'id="btnLogoutNow"[^>]*disabled',
+                         "options 注销按钮初始未禁用")
+
+        # 6. live region
+        self.assertIn('id="statusTitle" role="status" aria-live="polite"', popup_html,
+                      "popup 状态标题缺少 live region")
+        self.assertIn('id="stOnline" role="status" aria-live="polite"', options_html,
+                      "options 状态文本缺少 live region")
+
+        # 7. 流量条精确百分比
+        self.assertIn("Math.max(0, Math.min(100, exactDlPct))", common,
+                      "流量条仍把 0/100 夹成 6/94，视觉比例与文案矛盾")
+
+        # 8. 可见表单/按钮
+        self.assertIn("function isElementVisible", content,
+                      "content 未实现可见性判断，隐藏 f0 表单会被误判为可见")
+        self.assertIn('input[type="button"][name="0MKKey"]', content,
+                      "content 未优先选择可见的 Dr.COM 登录按钮")
+        self.assertNotIn("document.querySelector('input[name=\"0MKKey\"]')", content,
+                         "content 仍可能命中隐藏的 0MKKey 输入框")
+        self.assertIn("queryVisible('input[name=\"DDDDD\"]')", content,
+                      "fillAndSubmit 未使用可见用户名输入框")
+
+        # 9. 注销并发：未确认注销时保留残留标记
+        self.assertIn("logoutResidualOnline: true", background,
+                      "注销未确认时未保留残留标记，暂停可能被自动撤销")
+        self.assertIn("renewAuthLock", content,
+                      "content 未对认证锁续租，SW 回收后跨标签锁会失效")
 
 
 if __name__ == "__main__":

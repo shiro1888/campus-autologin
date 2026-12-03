@@ -59,7 +59,7 @@
           <span class="dot"></span>
         </div>
         <div class="status-content">
-          <div class="status-title" id="statusTitle">正在检测…</div>
+          <div class="status-title" id="statusTitle" role="status" aria-live="polite" aria-atomic="true">正在检测…</div>
           <div class="status-desc" id="statusDesc" style="display: none;"></div>
         </div>
         <span class="status-state-pill" id="statusStatePill">检测中</span>
@@ -188,7 +188,7 @@
         <span id="btnLoginText">立即登录</span>
       </button>
 
-      <button type="button" id="btnLogout" class="btn-secondary" title="注销下线当前校园网会话">
+      <button type="button" id="btnLogout" class="btn-secondary" title="注销下线当前校园网会话" disabled>
         <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
           <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/>
           <polyline points="16 17 21 12 16 7"/>
