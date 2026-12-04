@@ -332,10 +332,20 @@
     if (!el) return false;
     if (String(el.type || '').toLowerCase() === 'hidden') return false;
     if (el.hidden) return false;
-    // display:none / visibility:hidden 的元素没有布局盒
+    // display:none（含祖先）的元素没有布局盒
     if (typeof el.getClientRects === 'function') {
       const rects = el.getClientRects();
       if (rects && rects.length === 0) return false;
+    }
+    // visibility:hidden 的元素仍保留布局盒（getClientRects / offsetWidth 均非零），
+    // 必须单独用计算样式排除，否则会重新选中被隐藏的 f0 表单并「点了没反应却报已提交」。
+    try {
+      if (typeof window.getComputedStyle === 'function') {
+        const cs = window.getComputedStyle(el);
+        if (cs && cs.visibility === 'hidden') return false;
+      }
+    } catch (e) {
+      /* 取不到计算样式就按其余判断结果处理 */
     }
     // 部分环境（测试/旧浏览器）不实现 getClientRects，退回尺寸判断；
     // 两者都没有时按可见处理，避免把正常控件误判为隐藏。
@@ -346,28 +356,39 @@
     return true;
   }
 
-  /** 在匹配选择器的元素中取第一个可见项 */
-  function queryVisible(selector) {
+  /** 在匹配选择器的元素中取第一个可见项；传入 form 时只取归属该表单的元素 */
+  function queryVisible(selector, form) {
     const list = document.querySelectorAll(selector);
     for (let i = 0; i < list.length; i++) {
+      if (form && list[i].form !== form) continue;
       if (isElementVisible(list[i])) return list[i];
     }
     return null;
   }
 
   /** 找到可见的登录按钮 */
-  function findLoginButton() {
+  function findLoginButton(form) {
     // Dr.COM 模板常把 f0 表单做成隐藏（含 <input type=hidden name="0MKKey">），
     // 可见按钮在 f1 表单里。直接 querySelector('input[name="0MKKey"]') 会命中
     // 隐藏项，click() 不会触发提交，却会让调用方误以为已提交。
     const candidates = [
       'input[type="button"][name="0MKKey"]',
       'input[type="submit"][name="0MKKey"]',
+      'input[type="image"][name="0MKKey"]',
       'button[name="0MKKey"]',
+      'input[name="0MKKey"]:not([type="hidden"])',
       'input[type="submit"]',
       'button[name="authentication"]',
       'input[type="button"][onclick]'
     ];
+    // 优先取与账号密码框同属一个表单的按钮，避免误点页面上其它表单
+    // （修改密码 / 重置 / 语言切换等）的通用按钮；找不到再退回整页范围。
+    if (form) {
+      for (let i = 0; i < candidates.length; i++) {
+        const el = queryVisible(candidates[i], form);
+        if (el) return el;
+      }
+    }
     for (let i = 0; i < candidates.length; i++) {
       const el = queryVisible(candidates[i]);
       if (el) return el;
@@ -391,7 +412,7 @@
     setValue(passEl, password);
     selectIsp(isp);
 
-    const btn = findLoginButton();
+    const btn = findLoginButton(userEl.form || null);
     if (!btn) return false;
 
     // 同步写入隐藏表单 f0，页面逻辑直接读它
@@ -617,7 +638,11 @@
         }
         const token = res.token;
         let released = false;
+        let lockLost = false;   // 续租被后台明确拒绝：租约已丢失，不得再做任何认证提交
         let heartbeat = null;
+        function isLocked() {
+          return !released && !lockLost;
+        }
         function stopHeartbeat() {
           if (heartbeat) {
             clearInterval(heartbeat);
@@ -651,15 +676,19 @@
         // 还在提交时另一个标签就能抢锁。
         heartbeat = setInterval(function () {
           try {
-            chrome.runtime.sendMessage({ type: 'renewAuthLock', token: token }, function () {
-              void chrome.runtime.lastError;
+            chrome.runtime.sendMessage({ type: 'renewAuthLock', token: token }, function (renewRes) {
+              if (chrome.runtime.lastError) return;   // SW 暂不可达：不能据此断定租约已丢失
+              if (renewRes && renewRes.ok === false) {
+                lockLost = true;
+                stopHeartbeat();
+              }
             });
           } catch (e) {}
         }, 10000);
 
         let p;
         try {
-          p = fn();
+          p = fn(isLocked);
         } catch (e) {
           release();
           return;
@@ -722,7 +751,7 @@
           // 多标签协调：已有标签在认证中就拿不到锁，安静退出。
           // 锁由后台持有（令牌 + 40s 租期），withLock 会在流程结束后携带令牌释放；
           // 即使标签页中途被关闭，租期到期也会自动兜底释放，不会留下残留。
-          withLock(async function () {
+          withLock(async function (isLocked) {
             // 拿到锁后再复查一次在线状态：等待表单期间后台 alarm 可能已完成登录，
             // 若此刻已在线就不要再提交表单（会把刚建立的会话踢下线）。
             const alreadyOnline = await checkStatus().catch(function () { return false; });
@@ -731,6 +760,7 @@
               report({ ok: true, online: true, message: '页面加载时已在线，无需登录' });
               return;
             }
+            if (!isLocked()) return;
             // 提交表单前再次核对设置与 manualLogout：等待表单及 status 查询期间
             // 用户可能已在弹出面板/快捷键中点击了注销或关闭了自动填写。
             const latestSettings = await getSettings();
@@ -738,6 +768,7 @@
               hideHud();
               return;
             }
+            if (!isLocked()) return;
             showHud('校园网自动登录：正在提交认证…', 'loading');
             // 兜底：fillAndSubmit 内部任何未预期的 DOM 异常都不能让
             // loading 态 HUD 永久挂在页面上（loading 态不会自动淡出）。
@@ -805,6 +836,12 @@
                   // 兜底登录前复查「手动注销」标志：用户在等待期间点了注销时不得再把人登回。
                   const fresh = await getSettings();
                   if (settled) return;
+                  // 租约丢失（续租被拒）或已归还（页面隐藏 / bfcache 恢复）时，
+                  // 另一方可能已持有认证锁，此处绝不能无锁发起 directLogin。
+                  if (!isLocked()) {
+                    hideHud();
+                    return;
+                  }
                   if (fresh.paused || !fresh.enabled || !fresh.account || !fresh.password) {
                     hideHud();
                     report({ ok: false, online: false, message: '已手动注销，取消兜底登录' });
@@ -818,7 +855,11 @@
                   if (settled) return;
                   if (afterLogin.paused) {
                     hideHud();
-                    report({ ok: true, online: true, message: '登录成功，但自动登录已暂停' });
+                    // 只有登录真的成功才算「会话在线」；后台据此在暂停态标记残留会话，
+                    // 避免下一轮巡检把它误判成用户自行重登而静默解除注销。
+                    report(r.ok
+                      ? { ok: true, online: true, message: '登录成功，但自动登录已暂停' }
+                      : { ok: false, online: false, message: '已手动注销，兜底登录未生效' });
                     return;
                   }
                   // 门户/明文 HTTP 响应可能回显 upass=...；HUD 直接展示 r.msg 会泄露密码。

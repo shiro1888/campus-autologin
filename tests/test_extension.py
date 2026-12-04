@@ -3899,7 +3899,7 @@ console.log('SIDEBAR_NAV_OK');
         self.assertIn("SIDEBAR_NAV_OK", res.stdout)
 
         # 4. content.js proceedWithForm async/await 扁平化与 common.js View Transition 渐进增强
-        self.assertIn("withLock(async function () {", content_js)
+        self.assertIn("withLock(async function (isLocked) {", content_js)
         self.assertIn("await checkStatus()", content_js)
         self.assertIn("await directLogin(fresh.account, fresh.password, fresh.isp)", content_js)
         self.assertNotIn("directLogin(fresh.account, fresh.password, fresh.isp).then(", content_js)
@@ -5550,6 +5550,58 @@ vm.runInContext(src, sb);
                       "注销未确认时未保留残留标记，暂停可能被自动撤销")
         self.assertIn("renewAuthLock", content,
                       "content 未对认证锁续租，SW 回收后跨标签锁会失效")
+
+    def test_audit_round_lock_race_and_login_detection_invariants(self):
+        """认证锁恢复竞态、暂停态页面登录残留标记、租约丢失保护与登录按钮探测回归。"""
+        with open(os.path.join(EXT_DIR, "background.js"), encoding="utf-8") as f:
+            background = f.read()
+        with open(os.path.join(EXT_DIR, "content.js"), encoding="utf-8") as f:
+            content = f.read()
+
+        # background: restoreContentLock 必须防并发旧快照复活 / 覆盖其它认证操作
+        self.assertIn("let contentLockGen = 0", background)
+        self.assertIn("if (gen !== contentLockGen || activeAuthOp)", background,
+                      "restoreContentLock 在 await 之后未复核世代，可能复活已释放的锁")
+        self.assertIn("if (activeAuthOp) return false;", background,
+                      "restoreContentLock 不得覆盖正在进行的登录/注销")
+        self.assertGreaterEqual(background.count("contentLockGen += 1;"), 4,
+                                "锁的获取/释放/到期/恢复都必须推进世代")
+
+        # doLogout 必须先恢复可能由 SW 重启遗失的页面锁
+        logout_body = background[background.index("async function doLogout()"):]
+        self.assertLess(logout_body.index("await restoreContentLock();"),
+                        logout_body.index("if (activeAuthOp) {"),
+                        "doLogout 需在检查 activeAuthOp 之前恢复页面认证锁")
+
+        # contentResult：暂停态页面登录成功后要标记残留会话
+        result_body = background[background.index("msg.type === 'contentResult'"):]
+        self.assertIn("logoutResidualOnline: true", result_body[:1600],
+                      "暂停态页面登录成功未标记残留会话，注销会被下一轮巡检静默撤销")
+
+        # clearLogs 写盘失败要回滚内存
+        self.assertIn("eventLogs = prevLogs;", background,
+                      "clearLogs 写盘失败时必须回滚内存日志")
+
+        # 「IP 已在线」判定在登录接口与 chkstatus 共用
+        self.assertIn("const IP_ALREADY_ONLINE_RE", background)
+        self.assertEqual(background.count("IP_ALREADY_ONLINE_RE.test("), 2,
+                         "登录接口与 chkstatus 应共用同一「IP 已在线」正则")
+
+        # content：租约丢失保护 / 可见性 / 按钮探测
+        self.assertIn("function isLocked()", content)
+        self.assertIn("renewRes.ok === false", content,
+                      "续租被后台拒绝时未标记租约丢失")
+        self.assertIn("if (!isLocked())", content,
+                      "租约丢失后仍可能无锁发起认证")
+        self.assertIn("cs.visibility === 'hidden'", content,
+                      "visibility:hidden 的元素仍有布局盒，必须用计算样式排除")
+        self.assertIn('input[type="image"][name="0MKKey"]', content,
+                      "图片型 0MKKey 登录按钮被新白名单遗漏")
+        self.assertIn('input[name="0MKKey"]:not([type="hidden"])', content)
+        self.assertIn("findLoginButton(userEl.form || null)", content,
+                      "登录按钮应优先取与账号框同表单的按钮")
+        self.assertIn("online: false, message: '已手动注销，兜底登录未生效'", content,
+                      "暂停态下兜底登录失败不得上报 online:true")
 
 
 if __name__ == "__main__":

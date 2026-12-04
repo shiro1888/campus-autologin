@@ -114,6 +114,10 @@ const ERROR_MAP = {
   '禁止上网': '当前时段禁止上网'
 };
 
+// 门户对「该 IP 会话已存在」的两种回应（英文原文 / 中文）。登录接口与 chkstatus 共用同一判定，
+// 避免两处正则分叉导致其中一处把权威的在线证据当成失败并每秒重试。
+const IP_ALREADY_ONLINE_RE = /(?:ip\s*has\s*been\s*online|该\s*IP\s*已经在线)/i;
+
 // 连接状态机的全部取值（用于校验从 storage 恢复的值是否合法）
 const CONN_STATES = ['unknown', 'online', 'offline', 'unreachable', 'unparseable'];
 
@@ -125,6 +129,7 @@ let authStateEpoch = 0;        // 注销/重置/状态重置纪元，防止陈�
 let stateGen = 0;              // eventLogs / 状态落盘代数，防止 settingsChanged 用旧快照覆盖新日志
 let contentLockTimer = null;
 let contentLockToken = null;   // 内容脚本认证锁的持有令牌，释放时须校验
+let contentLockGen = 0;        // 锁世代：获取 / 释放 / 到期都会推进，防止并发 restore 用旧快照复活已释放的锁
 
 /**
  * 持久化内容脚本认证锁到 chrome.storage.session。
@@ -160,6 +165,7 @@ function scheduleContentLockRelease(token, ttlMs) {
   if (contentLockTimer) clearTimeout(contentLockTimer);
   contentLockTimer = setTimeout(() => {
     if (activeAuthOp === 'content' && contentLockToken === token) {
+      contentLockGen += 1;
       activeAuthOp = null;
       running = false;
       contentLockToken = null;
@@ -172,10 +178,18 @@ function scheduleContentLockRelease(token, ttlMs) {
 /** 从 session storage 恢复尚未过期的内容脚本锁到内存（SW 冷启动后调用） */
 async function restoreContentLock() {
   if (activeAuthOp === 'content' && contentLockToken) return true;
+  // 内存里已有其它认证操作（登录 / 注销）在持锁：绝不能被恢复出来的内容锁覆盖。
+  if (activeAuthOp) return false;
   const session = chrome.storage && chrome.storage.session;
   if (!session || typeof session.get !== 'function') return false;
+  const gen = contentLockGen;
   try {
     const data = await session.get(CONTENT_LOCK_KEY);
+    // await 期间锁可能已被获取 / 释放 / 到期，或有别的操作接管了认证通道：
+    // 此时读到的是旧快照，一律作废，以当前内存状态为准。
+    if (gen !== contentLockGen || activeAuthOp) {
+      return activeAuthOp === 'content' && !!contentLockToken;
+    }
     const lock = data && data[CONTENT_LOCK_KEY];
     if (!lock || !lock.token || !Number.isFinite(Number(lock.expiresAt))) {
       if (lock) await clearPersistedContentLock();
@@ -186,6 +200,7 @@ async function restoreContentLock() {
       await clearPersistedContentLock();
       return false;
     }
+    contentLockGen += 1;
     activeAuthOp = 'content';
     running = true;
     contentLockToken = lock.token;
@@ -740,7 +755,7 @@ async function checkStatus() {
     .filter((v) => v != null && String(v).trim() !== '')
     .join(' ');
   const online = Number(data.result) === 1 ||
-    /(?:ip\s*has\s*been\s*online|该\s*IP\s*已经在线)/i.test(statusReason);
+    IP_ALREADY_ONLINE_RE.test(statusReason);
   return { reachable: true, online: online, raw: data, pingMs: pingMs, pingHistory: getPingHistory(),
            message: online ? '当前已在线' : '当前未登录' };
 }
@@ -853,7 +868,7 @@ async function doLogin(settings) {
   // 「该 IP 已经在线」不是错误：门户在说这个 IP 的会话是好的（常见于多设备/重复提交）。
   // 若当成失败，就会每秒重试一个「本来就成功」的请求。
   // 更不能计入 authError 降频 —— 用户凭据没问题。
-  if (/ip has been online/i.test(portalReason)) {
+  if (IP_ALREADY_ONLINE_RE.test(portalReason)) {
     return ok('该 IP 已经在线，无需重复登录', true);
   }
   // 判定「凭据类错误」必须只看**门户自己给出的原因**，不能看我们拼出来的提示文案。
@@ -926,6 +941,9 @@ async function doLogout() {
   logoutClaiming = true;
   doLogoutInFlight = (async () => {
     await hydrateState();
+    // SW 冷启动后内存里没有 activeAuthOp，但 session storage 里可能还有页面标签持有的认证锁：
+    // 必须先恢复，否则下面的「让出等待 / 占用者」分支全被跳过，会与页面登录并发。
+    await restoreContentLock();
     const prevSettings = await getSettings();
     const prevManualLogout = !!prevSettings.manualLogout;
 
@@ -1768,9 +1786,15 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     hydrateState()
       .then(() => enqueueLogWrite(async () => {
         stateGen += 1;
+        // 写盘失败时必须回滚内存：否则界面提示「清空失败」，内存却已空，
+        // 下一次 saveResult 会把空数组写盘，日志在用户不知情时被清掉。
+        const prevLogs = eventLogs;
         eventLogs = [];
         const ok = await setState({ eventLogs: [] });
-        if (!ok) throw new Error('storage write failed');
+        if (!ok) {
+          eventLogs = prevLogs;
+          throw new Error('storage write failed');
+        }
       }))
       .then(() => sendResponse({ ok: true }))
       .catch(() => sendResponse({ ok: false }));
@@ -1784,6 +1808,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         sendResponse({ ok: false, busy: true, reason: activeAuthOp || (logoutClaiming ? 'logout' : 'running') });
         return;
       }
+      contentLockGen += 1;
       activeAuthOp = 'content';
       running = true;
       // 为每次获取颁发唯一令牌，释放时必须携带，防止第一个标签结束后误释放第二个标签的锁。
@@ -1822,6 +1847,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       // 只有持有当前令牌的一方才能释放；无令牌的旧版消息一律忽略，
       // 避免扩展 reload 后残留的旧标签页误清新实例的锁。
       if (activeAuthOp === 'content' && msg.token && msg.token === contentLockToken) {
+        contentLockGen += 1;
         activeAuthOp = null;
         running = false;
         contentLockToken = null;
@@ -1843,14 +1869,22 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     // 否则「注销成功 → 3 秒内页面 directLogin 又把会话拉回在线 → 再点注销」可能
     // 复用旧的成功结果而不发请求，界面显示已注销但实际仍在线。
     if (r.ok || r.online) authStateEpoch += 1;
-    saveResult({
-      ok: !!r.ok,
-      state: r.state || (r.ok ? 'success' : (r.online ? 'success' : 'fail')),
-      online: !!r.online,
-      message: String(r.message || '页面自动填写完成'),
-      time: nowText(),
-      from: '页面脚本'
-    })
+    // 暂停（手动注销）期间页面登录又把会话拉回在线：标记残留会话，
+    // 否则下一轮巡检看到「暂停 + 在线 + 无残留标记」会误判为用户自行重登，静默撤销注销。
+    const markResidual = r.online
+      ? getSettings()
+          .then((s) => (s && s.manualLogout ? setState({ logoutResidualOnline: true }) : null))
+          .catch(() => {})
+      : Promise.resolve();
+    markResidual
+      .then(() => saveResult({
+        ok: !!r.ok,
+        state: r.state || (r.ok ? 'success' : (r.online ? 'success' : 'fail')),
+        online: !!r.online,
+        message: String(r.message || '页面自动填写完成'),
+        time: nowText(),
+        from: '页面脚本'
+      }))
       .then(() => sendResponse({ ok: true }))
       .catch(() => sendResponse({ ok: false }));
     return true;
