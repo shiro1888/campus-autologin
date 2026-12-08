@@ -70,9 +70,9 @@ try {
     $fakeAccount  = "NONEXISTENT_ACC_"  + [System.Guid]::NewGuid().ToString("N")
 
     $p1 = Start-Process powershell -ArgumentList "-NoProfile", "-File", "`"$scriptInClone`"", "-Account", "`"$fakeAccount`"", "-Password", "`"$fakePassword`"" -NoNewWindow -Wait -PassThru -RedirectStandardOutput (Join-Path $tmpClone "test1_stdout.txt") -RedirectStandardError (Join-Path $tmpClone "test1_stderr.txt")
-    
+
     $out1 = if (Test-Path (Join-Path $tmpClone "test1_stdout.txt")) { Get-Content (Join-Path $tmpClone "test1_stdout.txt") -Raw -Encoding UTF8 } else { "" }
-    
+
     # 强断言 A: 退出码必须严格为 1
     if ($p1.ExitCode -ne 1) {
         Write-Host "  [失败] 预期退出码为 1，但实际返回 $($p1.ExitCode)" -ForegroundColor Red

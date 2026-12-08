@@ -1833,8 +1833,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       if (activeAuthOp === 'content' && msg.token && msg.token === contentLockToken) {
         const expiresAt = Date.now() + 40000;
         scheduleContentLockRelease(contentLockToken, 40000);
-        persistContentLock(contentLockToken, expiresAt);
-        sendResponse({ ok: true });
+        // 与 acquireAuthLock 一致：先落 session storage 再回包，避免 SW 立即休眠丢弃续租写入。
+        persistContentLock(contentLockToken, expiresAt).finally(() => sendResponse({ ok: true }));
       } else {
         sendResponse({ ok: false });
       }
@@ -1855,7 +1855,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           clearTimeout(contentLockTimer);
           contentLockTimer = null;   // 一并清引用，避免留下已失效的句柄
         }
-        void clearPersistedContentLock();
+        // 等 session storage 清理完成后再回包，避免 SW 在回包后即刻回收导致旧锁残留。
+        clearPersistedContentLock().finally(() => sendResponse({ ok: true }));
+        return;
       }
       sendResponse({ ok: true });
     });

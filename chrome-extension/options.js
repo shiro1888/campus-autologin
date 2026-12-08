@@ -87,13 +87,21 @@ const logoutConfirmBtn = createConfirmButton({
   },
   onConfirm: (btn) => {
     btn.disabled = true;
+    btn.setAttribute('aria-busy', 'true');
     showToast('正在请求注销下线…', 'info');
 
     chrome.runtime.sendMessage({ type: 'logout' }, (res) => {
-      btn.disabled = false;
+      btn.removeAttribute('aria-busy');
       if (chrome.runtime.lastError || !res) {
+        btn.disabled = false;
         showToast('注销超时，请到登录网站手动注销', 'err');
         return;
+      }
+      const loggedOut = !!(res.ok && !res.skipped);
+      if (loggedOut) {
+        lastOnlineState = false;
+      } else {
+        btn.disabled = false;
       }
       showToast(res.message || '注销完成', res.skipped ? 'info' : (res.ok ? 'ok' : 'err'));
       refreshStatus();
@@ -125,6 +133,7 @@ function updateTopology(res) {
   };
 
   if (!res) {
+    lastUnparseableState = false;
     setTopoState('off');
     clientIp.textContent = '未获取到';
     setTelemetryAria(clientNode, '本机设备，暂未获取到局域网 IP，点击刷新状态');
@@ -160,6 +169,7 @@ function updateTopology(res) {
   }
 
   if (!res.reachable) {
+    lastUnparseableState = false;
     setTopoState('off');
     if (authVal) authVal.textContent = '连接失败';
     if (authChip) authChip.className = 'topo-chip-badge off';
@@ -168,6 +178,7 @@ function updateTopology(res) {
     setTelemetryAria(internetNode, '广域互联网未连接，网关不可达，点击尝试立即登录');
     if (linkAuth) linkAuth.className = 'topo-link off';
   } else if (res.online) {
+    lastUnparseableState = false;
     setTopoState('on');
     if (authVal) authVal.textContent = '已认证 ✓';
     if (authChip) authChip.className = 'topo-chip-badge on';
@@ -180,6 +191,7 @@ function updateTopology(res) {
     // 强制门户（unparseable）与普通「待认证」区分开：否则同一页面会同时出现
     //「未识别的网络」和「待认证」，误导用户去改密码。
     const unparseable = !!res.unparseable;
+    lastUnparseableState = unparseable;
     if (authVal) authVal.textContent = res.manualLogout ? '已暂停' : (unparseable ? '未识别' : '待认证');
     if (authChip) authChip.className = 'topo-chip-badge wait';
     if (internetVal) internetVal.textContent = unparseable ? '非认证网络' : '局域网受限';
@@ -410,7 +422,17 @@ function syncOfflineRow() {
 }
 
 let statusReqSeq = 0;
+let statusRefreshCompleters = [];
 let statusSpinTimer = null;
+
+function flushStatusCompleters(ok) {
+  if (!statusRefreshCompleters.length) return;
+  const list = statusRefreshCompleters;
+  statusRefreshCompleters = [];
+  list.forEach((fn) => {
+    try { fn(ok); } catch (_) { /* 隔离单个回调异常，确保其余等待者正常收到结果 */ }
+  });
+}
 
 function setTelemetryAria(id, label) {
   const el = $(id);
@@ -418,6 +440,7 @@ function setTelemetryAria(id, label) {
 }
 
 let lastOnlineState = null;
+let lastUnparseableState = false;
 let heroRippleRaf = 0;
 
 /** 触发 Hero 状态卡网络认证成功的形态扩散波纹（双 rAF 零同步回流重播） */
@@ -447,6 +470,9 @@ function triggerHeroRipple() {
 
 /** 刷新顶部诊断卡片状态 */
 function refreshStatus(cb) {
+  if (typeof cb === 'function') {
+    statusRefreshCompleters.push(cb);
+  }
   const reqId = ++statusReqSeq;
   const checkBtn = $('btnCheckStatus');
   const topoStrip = $('networkTopology');
@@ -455,6 +481,7 @@ function refreshStatus(cb) {
     clearTimeout(statusSpinTimer);
     statusSpinTimer = null;
   }
+  statusRefreshCompleters = [];
   if (checkBtn) {
     checkBtn.classList.add('spinning');
     checkBtn.setAttribute('aria-busy', 'true');
@@ -535,7 +562,7 @@ function refreshStatus(cb) {
       healthMeter.render(null);
       updateTopology(null);
       // 明确告知调用方「本次刷新失败」，否则按钮回调仍会弹「状态已更新」的假成功。
-      if (cb) cb(false);
+      flushStatusCompleters(false);
       return;
     }
 
@@ -633,7 +660,7 @@ function refreshStatus(cb) {
     if (currentSectionKey === 'overview') {
       triggerTelemetryFade();
     }
-    if (cb) cb(true);
+    flushStatusCompleters(true);
   });
 }
 
@@ -1148,6 +1175,10 @@ bindInteractiveNode($('topoNodeInternet'), () => {
   if ($('statusWidget')?.classList.contains('hero-on')) {
     refreshStatus((ok) => showToast(ok ? '外网链路畅通 · 状态已同步' : '后台未响应，无法刷新外网状态',
       ok ? 'ok' : 'err'));
+  } else if (lastUnparseableState) {
+    // 处于未识别的强制门户网络：与提示文案一致，只刷新状态，不向非校园网发送登录凭据
+    refreshStatus((ok) => showToast(ok ? '网络与认证状态已更新' : '后台未响应，状态未更新',
+      ok ? 'info' : 'err'));
   } else {
     $('btnLoginNow')?.click();
   }
@@ -1427,6 +1458,7 @@ chrome.storage.onChanged.addListener((onOptionsStorageChanged = (changes, area) 
     const sel = $('isp');
     const raw = String(changes.isp.newValue);
     const next = ['1', '2', '3', '4'].indexOf(raw) !== -1 ? raw : '1';
+    if (sel && sel.dataset) sel.dataset.savedValue = next;
     if (sel && sel.value !== next) {
       sel.value = next;
       syncCustomSelect('isp');
@@ -1538,6 +1570,7 @@ window.addEventListener('pagehide', () => {
     clearTimeout(statusSpinTimer);
     statusSpinTimer = null;
   }
+  statusRefreshCompleters = [];
   if (heroRippleRaf && typeof cancelAnimationFrame === 'function') {
     cancelAnimationFrame(heroRippleRaf);
     heroRippleRaf = 0;

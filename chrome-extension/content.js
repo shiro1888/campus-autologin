@@ -233,13 +233,22 @@
     return s;
   }
 
+  // 与 background.js 同源：「该 IP 已经在线」是门户对 chkstatus / login 的权威在线回应
+  // （部分 AC 在会话已建立时返回 result=0 + msga，而不是 result=1）。
+  const IP_ALREADY_ONLINE_RE = /(?:ip\s*has\s*been\s*online|该\s*IP\s*已经在线)/i;
+
   /** 同源查询在线状态 */
   function checkStatus() {
     const nonce = Date.now() + '' + Math.floor(Math.random() * 1000);
     return fetchPortalText('/drcom/chkstatus?callback=dr1001&v=' + nonce + '&lang=zh&jsVersion=' + JS_VERSION)
       .then(function (t) {
         const d = parseJsonp(t);
-        return d ? Number(d.result) === 1 : false;
+        if (!d) return false;
+        if (Number(d.result) === 1) return true;
+        const reason = [d.msga, d.msg]
+          .filter(function (v) { return v != null && String(v).trim() !== ''; })
+          .join(' ');
+        return IP_ALREADY_ONLINE_RE.test(reason);
       })
       .catch(function () { return false; });
   }
@@ -262,7 +271,7 @@
             .trim();
           // 「该 IP 已经在线」不是失败：门户在说会话是好的（与 background.js 对齐）。
           // 否则兜底登录会把一个本来就成功的会话显示成「登录失败」。
-          if (/ip has been online/i.test(rawMsg)) return { ok: true, msg: '' };
+          if (IP_ALREADY_ONLINE_RE.test(rawMsg)) return { ok: true, msg: '' };
           return { ok: code === '1' || code.toLowerCase() === 'ok', msg: formatErrMsg(rawMsg) };
         }
         // 非结构化响应只认明确的成功标记（纯文本 ok / 成功结果页 / 认证成功）。
@@ -445,7 +454,7 @@
       // 同样包含 DDDDD / upass / 0MKKey，仅按选择器存在性判断会过早命中隐藏表单。
       const hasUser = queryVisible('input[name="DDDDD"]');
       const hasPass = queryVisible('input[name="upass"]');
-      if (hasUser && hasPass && findLoginButton()) {
+      if (hasUser && hasPass && findLoginButton(hasUser.form || null)) {
         cb(true);
         return;
       }

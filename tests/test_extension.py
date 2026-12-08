@@ -5603,6 +5603,147 @@ vm.runInContext(src, sb);
         self.assertIn("online: false, message: '已手动注销，兜底登录未生效'", content,
                       "暂停态下兜底登录失败不得上报 online:true")
 
+    def test_content_online_parity_lock_flush_and_options_interactions(self):
+        """回归验证：
+        1. content.js checkStatus / directLogin 与 background.js 共用「该 IP 已经在线」在线判据；
+        2. background.js renewAuthLock / releaseAuthLock 必须等待 session storage 写/删后再回包；
+        3. options.js：unparseable 拓扑节点点击刷新而非发登录、跨页 ISP 同步刷新 savedValue、
+           并发 refreshStatus 回调不丢失、注销成功不提前复位禁用态。
+        """
+        with open(os.path.join(EXT_DIR, "background.js"), encoding="utf-8") as f:
+            background = f.read()
+        with open(os.path.join(EXT_DIR, "content.js"), encoding="utf-8") as f:
+            content = f.read()
+        with open(os.path.join(EXT_DIR, "options.js"), encoding="utf-8") as f:
+            options = f.read()
+
+        # 结构守卫
+        self.assertIn("const IP_ALREADY_ONLINE_RE", content)
+        self.assertEqual(content.count("IP_ALREADY_ONLINE_RE.test("), 2,
+                         "content.js 的 checkStatus 与 directLogin 必须共用 IP_ALREADY_ONLINE_RE")
+        self.assertIn("findLoginButton(hasUser.form || null)", content,
+                      "waitForForm 应与 fillAndSubmit 一致优先检查同表单按钮")
+        self.assertIn("persistContentLock(contentLockToken, expiresAt).finally(() => sendResponse({ ok: true }))",
+                      background, "renewAuthLock 必须等待 session storage 落盘后再回包")
+        self.assertIn("clearPersistedContentLock().finally(() => sendResponse({ ok: true }))",
+                      background, "releaseAuthLock 必须等待 session storage 清理后再回包")
+        self.assertIn("function flushStatusCompleters(", options,
+                      "options.js refreshStatus 并发时不得丢弃前序调用方的回调")
+        self.assertIn("else if (lastUnparseableState)", options,
+                      "unparseable 网络下点击互联网拓扑节点必须刷新状态而非发登录请求")
+        self.assertIn("if (sel && sel.dataset) sel.dataset.savedValue = next;", options,
+                      "跨页同步 ISP 时必须同步刷新 savedValue，否则保存失败回滚会回到陈旧值")
+        self.assertIn("btn.setAttribute('aria-busy', 'true')", options)
+
+        # 运行时验证（Node VM）：content.js checkStatus / directLogin 与 background.js session 落盘顺序
+        import subprocess
+        node_script = f"""
+const fs = require('fs');
+const vm = require('vm');
+const assert = require('assert');
+const path = require('path');
+const extDir = {json.dumps(EXT_DIR)};
+
+(async () => {{
+  // 1) content.js: checkStatus & directLogin 识别中英文「该 IP 已经在线」
+  let nextBody = '';
+  let src = fs.readFileSync(path.join(extDir, 'content.js'), 'utf8');
+  const hook = 'if (document.readyState === \\'loading\\')';
+  const idx = src.lastIndexOf(hook);
+  assert.ok(idx > 0, 'content.js 入口锚点缺失');
+  src = src.slice(0, idx) + 'window.__checkStatus = checkStatus; window.__directLogin = directLogin;\\n' + src.slice(idx);
+
+  const cCtx = {{
+    console, setTimeout, clearTimeout, setInterval, clearInterval,
+    URLSearchParams, TextDecoder, TextEncoder, Uint8Array, Promise, Date, Math, Object, String, Number, Array, RegExp, Error,
+    AbortController: class {{ constructor() {{ this.signal = {{}}; }} abort() {{}} }},
+    fetch: async () => ({{
+      headers: {{ get: () => 'application/javascript; charset=utf-8' }},
+      arrayBuffer: async () => new TextEncoder().encode(nextBody).buffer
+    }}),
+    document: {{
+      readyState: 'complete',
+      addEventListener() {{}},
+      querySelectorAll: () => [],
+      querySelector: () => null,
+      getElementById: () => null
+    }},
+    window: {{ addEventListener() {{}}, removeEventListener() {{}} }},
+    chrome: {{
+      runtime: {{ lastError: null, sendMessage: () => {{}} }},
+      storage: {{ local: {{ get: (_d, cb) => cb({{ account: '', password: '', contentAutoFill: false }}) }} }}
+    }}
+  }};
+  cCtx.window = cCtx;
+  vm.runInNewContext(src, cCtx);
+
+  nextBody = 'dr1001({{"result":0,"msga":"ip has been online"}});';
+  assert.strictEqual(await cCtx.__checkStatus(), true, 'chkstatus 英文 ip has been online 必须判为在线');
+  nextBody = 'dr1001({{"result":0,"msg":"该 IP 已经在线"}});';
+  assert.strictEqual(await cCtx.__checkStatus(), true, 'chkstatus 中文 该 IP 已经在线 必须判为在线');
+  nextBody = 'dr1001({{"result":0,"msga":"not online"}});';
+  assert.strictEqual(await cCtx.__checkStatus(), false, 'chkstatus 普通 result=0 必须判为未在线');
+  nextBody = 'dr1002({{"result":0,"msga":"该 IP 已经在线"}});';
+  const dlRes = await cCtx.__directLogin('u', 'p', '1');
+  assert.strictEqual(dlRes.ok, true, 'directLogin 中文 该 IP 已经在线 必须判为成功');
+
+  // 2) background.js: renewAuthLock / releaseAuthLock 必须等待 session storage 异步完成后才 sendResponse
+  const bgSrc = fs.readFileSync(path.join(extDir, 'background.js'), 'utf8');
+  let onMsg = null;
+  let sessionStore = {{}};
+  let sessionSetDone = false;
+  let sessionRemoveDone = false;
+  const bgCtx = {{
+    console, setTimeout, clearTimeout, Date, Math, Object, String, Number, Array, RegExp, Error, Promise, URLSearchParams, TextDecoder, Uint8Array,
+    AbortController: class {{ constructor() {{ this.signal = {{}}; }} abort() {{}} }},
+    fetch: async () => {{ throw new Error('no net'); }},
+    chrome: {{
+      runtime: {{
+        lastError: null,
+        onInstalled: {{ addListener() {{}} }},
+        onStartup: {{ addListener() {{}} }},
+        onMessage: {{ addListener(fn) {{ onMsg = fn; }} }}
+      }},
+      alarms: {{ onAlarm: {{ addListener() {{}} }}, get: async () => null, create: async () => {{}} }},
+      webNavigation: {{ onCommitted: {{ addListener() {{}} }}, onErrorOccurred: {{ addListener() {{}} }} }},
+      action: {{ setBadgeText: async () => {{}}, setBadgeBackgroundColor: async () => {{}} }},
+      commands: {{ onCommand: {{ addListener() {{}} }} }},
+      storage: {{
+        local: {{ get: async () => ({{ initialized: true }}), set: async () => {{}} }},
+        session: {{
+          get: async (k) => ({{ [k]: sessionStore[k] }}),
+          set: (obj) => new Promise((r) => setTimeout(() => {{ Object.assign(sessionStore, obj); sessionSetDone = true; r(); }}, 20)),
+          remove: (k) => new Promise((r) => setTimeout(() => {{ delete sessionStore[k]; sessionRemoveDone = true; r(); }}, 20))
+        }}
+      }}
+    }}
+  }};
+  vm.runInNewContext(bgSrc, bgCtx);
+  const sendBg = (msg) => new Promise((resolve) => onMsg(msg, {{}}, resolve));
+
+  const acq = await sendBg({{ type: 'acquireAuthLock' }});
+  assert.strictEqual(acq.ok, true);
+  sessionSetDone = false;
+  const ren = await sendBg({{ type: 'renewAuthLock', token: acq.token }});
+  assert.strictEqual(ren.ok, true);
+  assert.strictEqual(sessionSetDone, true, 'renewAuthLock 必须在 session.set 完成后再回包');
+
+  sessionRemoveDone = false;
+  const rel = await sendBg({{ type: 'releaseAuthLock', token: acq.token }});
+  assert.strictEqual(rel.ok, true);
+  assert.strictEqual(sessionRemoveDone, true, 'releaseAuthLock 必须在 session.remove 完成后再回包');
+  assert.strictEqual(sessionStore.contentAuthLock, undefined);
+
+  console.log('AUDIT_RUNTIME_OK');
+}})().catch((e) => {{ console.error(e); process.exit(1); }});
+"""
+        res = subprocess.run(
+            ["node", "-e", node_script],
+            capture_output=True, text=True, encoding="utf-8", timeout=20
+        )
+        self.assertEqual(res.returncode, 0, f"回归运行时测试失败:\n{res.stderr}\n{res.stdout}")
+        self.assertIn("AUDIT_RUNTIME_OK", res.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()
