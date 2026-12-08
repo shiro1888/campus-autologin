@@ -481,7 +481,9 @@ function refreshStatus(cb) {
     clearTimeout(statusSpinTimer);
     statusSpinTimer = null;
   }
-  statusRefreshCompleters = [];
+  // 不能在这里清空回调队列：并发调用者的回调必须全部保留，由最后一次请求统一结算。
+  // （早期实现 push 后立刻清空，导致除最后一个调用者外其余回调永久丢失，
+  //   按钮会一直停在 loading 态或误报「状态已更新」。）
   if (checkBtn) {
     checkBtn.classList.add('spinning');
     checkBtn.setAttribute('aria-busy', 'true');

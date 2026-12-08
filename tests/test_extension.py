@@ -5744,6 +5744,118 @@ const extDir = {json.dumps(EXT_DIR)};
         self.assertEqual(res.returncode, 0, f"回归运行时测试失败:\n{res.stderr}\n{res.stdout}")
         self.assertIn("AUDIT_RUNTIME_OK", res.stdout)
 
+    def test_options_refresh_status_keeps_all_concurrent_callbacks(self):
+        """options.js refreshStatus 并发调用时，所有调用方的回调都必须被触发。
+
+        回调队列在函数开头 push 后曾被立刻清空（`statusRefreshCompleters = []`），
+        结果只有最后一次调用者的回调会被 flush，前序调用方永远收不到结果：
+        按钮停在 loading 态，或误报「状态已更新」。这里用 Node VM 实测
+        「连续 3 次调用必须触发 3 个回调」，并结构守卫禁止在 push 之后清空队列。
+        """
+        with open(os.path.join(EXT_DIR, "options.js"), encoding="utf-8") as f:
+            options = f.read()
+
+        # 结构守卫：refreshStatus 内不得在 push 之后重置回调队列
+        body = options[options.index("function refreshStatus(cb) {"):]
+        body = body[:body.index("\n}\n") + 3]
+        push_idx = body.index("statusRefreshCompleters.push(cb);")
+        reset_idx = body.find("statusRefreshCompleters = [];")
+        self.assertEqual(
+            reset_idx, -1,
+            "refreshStatus 不得在函数体内清空回调队列，否则并发调用者的回调会永久丢失"
+        )
+        self.assertGreater(push_idx, -1, "refreshStatus 必须登记调用方回调")
+
+        import subprocess
+
+        node_script = r"""
+const fs = require('fs');
+const path = require('path');
+const vm = require('vm');
+const assert = require('assert');
+const extDir = process.argv[1];
+
+function makeNode(id) {
+  const listeners = {}, attrs = {}, cls = new Set();
+  return {
+    id, value: '', checked: false, disabled: false, hidden: false,
+    offsetLeft: 0, offsetTop: 0, offsetWidth: 0, offsetHeight: 0,
+    textContent: '', className: '', innerHTML: '', dataset: {}, style: {}, files: [], options: [{ value: '1' }],
+    classList: {
+      add: (...xs) => xs.forEach((x) => cls.add(x)),
+      remove: (...xs) => xs.forEach((x) => cls.delete(x)),
+      toggle: (x, f) => { if (f === undefined) f = !cls.has(x); f ? cls.add(x) : cls.delete(x); return f; },
+      contains: (x) => cls.has(x)
+    },
+    setAttribute(k, v) { attrs[k] = String(v); },
+    getAttribute(k) { return attrs[k] ?? null; },
+    removeAttribute(k) { delete attrs[k]; },
+    addEventListener(t, fn) { (listeners[t] = listeners[t] || []).push(fn); },
+    removeEventListener() {},
+    appendChild() {}, removeChild() {}, remove() {},
+    querySelectorAll() { return []; }, querySelector() { return null; }, closest() { return null; },
+    focus() {}, click() {}
+  };
+}
+
+const html = fs.readFileSync(path.join(extDir, 'options.html'), 'utf8');
+const elements = {};
+for (const m of html.matchAll(/id=["']([^"']+)["']/g)) elements[m[1]] = makeNode(m[1]);
+const get = (id) => (id && typeof id === 'object') ? id : (elements[id] || (elements[id] = makeNode(String(id))));
+
+let statusRequests = 0;
+const sandbox = {
+  console,
+  setTimeout: (fn) => { if (typeof fn === 'function') fn(); return 1; },
+  clearTimeout() {}, setInterval: () => 1, clearInterval() {},
+  Blob: function () {}, URL: { createObjectURL: () => '', revokeObjectURL() {} },
+  document: {
+    getElementById: get, querySelectorAll: () => [], querySelector: () => null,
+    addEventListener() {}, createElement: () => makeNode('tmp'), createElementNS: () => makeNode('svg'),
+    body: { appendChild() {}, removeChild() {} },
+    documentElement: { setAttribute() {}, removeAttribute() {} }
+  },
+  window: {
+    matchMedia: () => ({ matches: false, addEventListener() {} }),
+    addEventListener() {}, open() {}, close() {}, confirm: () => false,
+    location: { hash: '' }, history: { replaceState() {} }
+  },
+  navigator: { platform: 'Win32', userAgent: 'Chrome' },
+  Element: function () {},
+  chrome: {
+    storage: {
+      local: { get: (arg, cb) => cb && cb(arg && typeof arg === 'object' ? { ...arg } : {}), set: (_d, cb) => cb && cb() },
+      onChanged: { addListener() {} }
+    },
+    runtime: {
+      getManifest: () => ({ version: '1.3.0' }), getURL: () => '', lastError: null,
+      sendMessage: (m, cb) => { if (m && m.type === 'status') statusRequests += 1; if (cb) cb({ reachable: false, online: false }); }
+    }
+  }
+};
+sandbox.window.document = sandbox.document;
+vm.createContext(sandbox);
+vm.runInContext(fs.readFileSync(path.join(extDir, 'common.js'), 'utf8'), sandbox);
+vm.runInContext(fs.readFileSync(path.join(extDir, 'options.js'), 'utf8'), sandbox);
+
+const refreshStatus = vm.runInContext('refreshStatus', sandbox);
+const fired = [];
+refreshStatus(() => fired.push('cb1'));
+refreshStatus(() => fired.push('cb2'));
+refreshStatus(() => fired.push('cb3'));
+
+assert.ok(statusRequests >= 3, '三次调用应各发一次 status 请求，实际 ' + statusRequests);
+assert.deepStrictEqual(fired, ['cb1', 'cb2', 'cb3'],
+  '并发 refreshStatus 必须触发全部回调，实际只触发: ' + JSON.stringify(fired));
+console.log('REFRESH_CALLBACKS_OK');
+"""
+        res = subprocess.run(
+            ["node", "-e", node_script, EXT_DIR],
+            capture_output=True, text=True, encoding="utf-8", timeout=30
+        )
+        self.assertEqual(res.returncode, 0, f"refreshStatus 回调回归失败:\n{res.stderr}\n{res.stdout}")
+        self.assertIn("REFRESH_CALLBACKS_OK", res.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()
