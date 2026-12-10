@@ -11,10 +11,15 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: campus-autologin-ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   unit-and-syntax:
     name: Syntax Check & Unit Tests (Ubuntu)
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -42,6 +47,7 @@ jobs:
   history-clean-e2e:
     name: Clean History E2E (Windows)
     runs-on: windows-latest
+    timeout-minutes: 20
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
