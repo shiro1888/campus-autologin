@@ -977,6 +977,10 @@ function createActivityTimeline(cfg = {}) {
 
   const drawerOnInit = getDrawer();
   if (drawerOnInit && typeof drawerOnInit.addEventListener === 'function') {
+    if (typeof drawerOnInit.hasAttribute === 'function' && typeof drawerOnInit.setAttribute === 'function' &&
+        !drawerOnInit.hasAttribute('tabindex')) {
+      drawerOnInit.setAttribute('tabindex', '-1');
+    }
     drawerOnInit.addEventListener('focusout', onDrawerFocusOut);
   }
   if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {

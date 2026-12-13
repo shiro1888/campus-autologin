@@ -94,6 +94,7 @@ const popupToast = createToastManager({
 });
 let refreshSeq = 0;
 let refreshCompleters = [];
+let loginInFlight = false;
 let spinTimer = null;
 let deferredRefreshTimer = null;
 let ispFocusOutTimer = null;
@@ -103,7 +104,6 @@ let dismissedStoredMsgKey = '';
 
 const setMsg = (text, kind, autoDismissMs = 3200, isStoredReplay = false) => {
   if (!isStoredReplay) {
-    dismissedStoredMsgKey = '';
     userToastExpiresAt = text
       ? Date.now() + (kind === 'err' ? 12000 : (autoDismissMs || 3200))
       : 0;
@@ -235,10 +235,12 @@ function syncIspDisplay(ispCode) {
   }
   const sheet = $('ispQuickSheet');
   if (sheet) {
+    const isOpen = sheet.classList.contains('open');
     sheet.querySelectorAll('.isp-sheet-btn').forEach((btn) => {
       const active = btn.getAttribute('data-isp') === meta.code;
       btn.classList.toggle('active', active);
       btn.setAttribute('aria-checked', active ? 'true' : 'false');
+      btn.tabIndex = (isOpen && active) ? 0 : -1;
     });
   }
 }
@@ -349,7 +351,7 @@ function refresh(onComplete, opts = {}) {
       renderPingSparkline(-1);
       popupFlowMeter.reset();
       const btnLogin = $('btnLogin');
-      if (btnLogin) {
+      if (btnLogin && !loginInFlight) {
         btnLogin.classList.remove('online-mode');
         $('btnLoginText').textContent = '立即登录';
       }
@@ -388,8 +390,10 @@ function refresh(onComplete, opts = {}) {
       setLocalIp('');
       $('onlineDuration').textContent = '网络断开';
       setTooltip($('onlineDuration'), '');
-      $('btnLogin').classList.remove('online-mode');
-      $('btnLoginText').textContent = paused ? '恢复登录' : '立即登录';
+      if (!loginInFlight) {
+        $('btnLogin').classList.remove('online-mode');
+        $('btnLoginText').textContent = paused ? '恢复登录' : '立即登录';
+      }
       $('btnLogout').disabled = true;
       logoutConfirmCtrl.reset();
     } else if (res.online) {
@@ -403,14 +407,21 @@ function refresh(onComplete, opts = {}) {
         // 「刷新状态」—— 后者只会重新拉状态，永远无法清除 manualLogout，
         // 用户在弹窗里会陷入「显示在线却无法恢复自动重连」的死角。
         setStatus('已在线 · 自动登录暂停', '当前会话仍在线；点「恢复登录」可恢复自动重连', 'on', '已暂停');
-        $('btnLogin').classList.remove('online-mode');
-        $('btnLoginText').textContent = '恢复登录';
+        if (!loginInFlight) {
+          $('btnLogin').classList.remove('online-mode');
+          $('btnLoginText').textContent = '恢复登录';
+        }
       } else {
         setStatus('已在线 · 认证通过', '', 'on');
-        $('btnLogin').classList.add('online-mode');
-        $('btnLoginText').textContent = '刷新状态';
+        if (!loginInFlight) {
+          $('btnLogin').classList.add('online-mode');
+          $('btnLoginText').textContent = '刷新状态';
+        }
       }
-      $('btnLogout').disabled = false;
+      const logoutBtn = $('btnLogout');
+      if (logoutBtn && logoutBtn.getAttribute('aria-busy') !== 'true') {
+        logoutBtn.disabled = false;
+      }
 
       const ip = [rawData.v4ip, rawData.ss5].find((v) => v && v !== '0.0.0.0') || '';
       setLocalIp(ip);
@@ -434,8 +445,10 @@ function refresh(onComplete, opts = {}) {
       } else {
         setStatus('未登录 · 需要认证', '已连上校园局域网，请点击登录', 'wait', '待认证');
       }
-      $('btnLogin').classList.remove('online-mode');
-      $('btnLoginText').textContent = paused ? '恢复登录' : '立即登录';
+      if (!loginInFlight) {
+        $('btnLogin').classList.remove('online-mode');
+        $('btnLoginText').textContent = paused ? '恢复登录' : '立即登录';
+      }
       $('btnLogout').disabled = true;
       logoutConfirmCtrl.reset();
 
@@ -480,6 +493,7 @@ $('btnLogin')?.addEventListener('click', () => {
     return;
   }
 
+  loginInFlight = true;
   btn.disabled = true;
   btn.classList.add('loading');
   btn.setAttribute('aria-busy', 'true');
@@ -487,6 +501,7 @@ $('btnLogin')?.addEventListener('click', () => {
   setMsg('正在连接校园网登录网站验证…', 'info');
 
   chrome.runtime.sendMessage({ type: 'login' }, (res) => {
+    loginInFlight = false;
     btn.disabled = false;
     btn.classList.remove('loading');
     btn.removeAttribute('aria-busy');
@@ -503,7 +518,8 @@ $('btnLogin')?.addEventListener('click', () => {
       triggerStatusRipple();
       lastPopupOnlineState = true;
     }
-    setMsg(res.message || '完成', res.skipped ? 'info' : (res.ok ? 'ok' : 'err'));
+    const toastKind = (res.skipped || res.pending || res.state === 'submitted') ? 'info' : (res.ok ? 'ok' : 'err');
+    setMsg(res.message || '完成', toastKind);
     if (deferredRefreshTimer) clearTimeout(deferredRefreshTimer);
     deferredRefreshTimer = setTimeout(() => {
       deferredRefreshTimer = null;
@@ -665,18 +681,19 @@ function toggleIspSheet(forceOpen, restoreFocus = false) {
   const open = typeof forceOpen === 'boolean' ? forceOpen : !ispQuickSheet.classList.contains('open');
   ispQuickSheet.classList.toggle('open', open);
   ispQuickSheet.setAttribute('aria-hidden', open ? 'false' : 'true');
+  const sheetBtns = ispQuickSheet.querySelectorAll('.isp-sheet-btn');
+  const activeBtn = ispQuickSheet.querySelector('.isp-sheet-btn.active') || sheetBtns[0] || null;
+  sheetBtns.forEach((btn) => {
+    btn.tabIndex = (open && btn === activeBtn) ? 0 : -1;
+  });
   if (accountIspEl) {
     accountIspEl.setAttribute('aria-expanded', open ? 'true' : 'false');
     if (!open && restoreFocus) {
       accountIspEl.focus();
     }
   }
-  if (open) {
-    const activeBtn = ispQuickSheet.querySelector('.isp-sheet-btn.active') ||
-      ispQuickSheet.querySelector('.isp-sheet-btn');
-    if (activeBtn && typeof activeBtn.focus === 'function') {
-      activeBtn.focus();
-    }
+  if (open && activeBtn && typeof activeBtn.focus === 'function') {
+    activeBtn.focus();
   }
 }
 
@@ -737,6 +754,7 @@ if (accountIspEl && ispQuickSheet) {
     }
     if (nextIdx !== -1) {
       e.preventDefault();
+      btns.forEach((b, i) => { b.tabIndex = i === nextIdx ? 0 : -1; });
       btns[nextIdx]?.focus();
     }
   });
@@ -768,7 +786,9 @@ document.addEventListener('keydown', (e) => {
     toggleIspSheet(false, true);
     return;
   }
-  dismissMsgBox();
+  if (dismissMsgBox()) {
+    e.preventDefault();
+  }
 });
 
 // --- 同步与切换深色/浅色主题 (Component: createThemeManager) ---
@@ -820,4 +840,11 @@ window.addEventListener('pagehide', () => {
     chrome.storage.onChanged.removeListener(onPopupStorageChanged);
   }
   if (privacyMask && privacyMask.destroy) privacyMask.destroy();
+});
+
+// pagehide 会销毁组件与监听器；若页面从 BFCache 恢复（persisted=true），直接重载恢复状态。
+window.addEventListener('pageshow', (e) => {
+  if (e && e.persisted) {
+    window.location.reload();
+  }
 });

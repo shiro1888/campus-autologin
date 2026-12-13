@@ -103,20 +103,16 @@ if ($dirty) {
 $filterRepoMode = $null
 if (Get-Command "git-filter-repo" -ErrorAction SilentlyContinue) {
     try {
-        & git filter-repo --version *> $null
-        if ($LASTEXITCODE -eq 0) {
-            $filterRepoMode = 'exe'
-        }
+        Invoke-FilterRepo -Mode 'exe' -RepoArgs @('--version') | Out-Null
+        $filterRepoMode = 'exe'
     } catch {
         $filterRepoMode = $null
     }
 }
 if (-not $filterRepoMode -and (Get-Command "python" -ErrorAction SilentlyContinue)) {
     try {
-        & python -m git_filter_repo --version *> $null
-        if ($LASTEXITCODE -eq 0) {
-            $filterRepoMode = 'module'
-        }
+        Invoke-FilterRepo -Mode 'module' -RepoArgs @('--version') | Out-Null
+        $filterRepoMode = 'module'
     } catch {
         $filterRepoMode = $null
     }
@@ -267,7 +263,8 @@ foreach ($item in @('123', '你的密码', '校园网密码', 'REDACTED', 'examp
     $benignTokens.Add($item)
 }
 $tokenPattern = ($benignTokens | Sort-Object -Unique | Where-Object { $_ } | ForEach-Object { [regex]::Escape($_) }) -join '|'
-$credPat = "(?<![a-zA-Z0-9_])password[`"']?[[:space:]]*[:=][[:space:]]*[`"'](?!$tokenPattern)[^`"']{3,}[`"']"
+# 使用 PCRE 十六进制转义 \x22 匹配双引号，避免 Windows PowerShell 5.1 传参给原生进程时剥离字面量 "
+$credPat = "(?<![a-zA-Z0-9_])password[\x22']?[[:space:]]*[:=][[:space:]]*[\x22'](?!$tokenPattern)[^\x22']{3,}[\x22']"
 
 $leak = @()
 foreach ($rev in (Invoke-Git @('rev-list', '--all'))) {

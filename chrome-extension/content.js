@@ -818,7 +818,6 @@
               window.addEventListener('pagehide', onAbortHide);
               fallbackTimer = setTimeout(async function () {
                 fallbackTimer = null;
-                window.removeEventListener('pagehide', onAbortHide);
                 if (settled) return;
                 try {
                   // 顺序很重要：先做权威判定，再参考页面文案。
@@ -853,7 +852,9 @@
                   }
                   if (fresh.paused || !fresh.enabled || !fresh.account || !fresh.password) {
                     hideHud();
-                    report({ ok: false, online: false, message: '已手动注销，取消兜底登录' });
+                    if (fresh.paused) {
+                      report({ ok: false, online: false, message: '已手动注销，取消兜底登录' });
+                    }
                     return;
                   }
                   const r = await directLogin(fresh.account, fresh.password, fresh.isp);

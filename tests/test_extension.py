@@ -5856,6 +5856,323 @@ console.log('REFRESH_CALLBACKS_OK');
         self.assertEqual(res.returncode, 0, f"refreshStatus 回调回归失败:\n{res.stderr}\n{res.stdout}")
         self.assertIn("REFRESH_CALLBACKS_OK", res.stdout)
 
+    def test_full_audit_concurrency_stacking_focus_and_script_regressions(self):
+        """全面深度审计回归守卫：
+        1. background.js：doLogout 在 autoLogin 补发注销走 _earlyAbort 后不得用 canRevertPause=true
+           重跑并清除 manualLogout；autoLogin 暂停态自愈不得用 checkStatus 前的旧快照覆盖新注销；
+        2. content.js：5 秒兜底回调期间保留 pagehide 监听（不提前卸载）；非 paused 取消不误报手动注销；
+        3. UI & CSS：Popup ISP 抽屉即时可见聚焦与 roving tabindex、Escape 关提示阻止关窗、
+           已关闭旧 toast 不复活、pending 登录弹 info、并发 refresh 不冲掉登录中/注销中状态、
+           Options .page-container 不创建 z-index 陷阱、自动深色强调色子代选择器对齐、
+           日志抽屉 tabindex=-1 防止内点自闭、外网拓扑节点按刷新后真实在线态弹提示、
+           rapid ISP/间隔保存序号防旧回滚；
+        4. 脚本与 CI：clean_history.ps1 使用 \\x22 避免 PS 5.1 剥离双引号、复用 Invoke-FilterRepo，
+           release.yml 按 ref 分组并发。
+        """
+        import subprocess
+
+        def read_rel(*parts):
+            with open(os.path.join(PROJECT_DIR, *parts), encoding="utf-8-sig") as f:
+                return f.read()
+
+        bg = read_rel("chrome-extension", "background.js")
+        content = read_rel("chrome-extension", "content.js")
+        common = read_rel("chrome-extension", "common.js")
+        popup_js = read_rel("chrome-extension", "popup.js")
+        popup_html = read_rel("chrome-extension", "popup.html")
+        popup_css = read_rel("chrome-extension", "popup.css")
+        options_js = read_rel("chrome-extension", "options.js")
+        options_html = read_rel("chrome-extension", "options.html")
+        options_css = read_rel("chrome-extension", "options.css")
+        clean_ps1 = read_rel("clean_history.ps1")
+        release_yml = read_rel(".github", "workflows", "release.yml")
+
+        # --- 1) content.js 结构守卫 ---
+        fb_start = content.index("fallbackTimer = setTimeout(async function () {")
+        fb_chunk = content[fb_start:fb_start + 350]
+        self.assertNotIn("removeEventListener('pagehide', onAbortHide)", fb_chunk,
+                         "5 秒兜底回调不得在 await 之前提前移除 pagehide 监听")
+        self.assertIn("if (fresh.paused) {", content,
+                      "非手动注销（如关闭自动填单/清空凭据）取消兜底时不得误报「已手动注销」")
+
+        # --- 2) Popup UI & CSS 守卫 ---
+        self.assertIn("visibility 0s linear 0.2s;", popup_css)
+        self.assertIn("visibility 0s linear 0s;", popup_css)
+        self.assertEqual(popup_html.count('class="isp-sheet-btn'), 4)
+        self.assertEqual(popup_html.count('tabindex="-1">'), 4,
+                         "收起状态的 .isp-sheet-btn 初始应为 tabindex=\"-1\"")
+        set_msg_chunk = popup_js[popup_js.index("const setMsg ="):popup_js.index("function isStaleLastResult")]
+        self.assertNotIn("dismissedStoredMsgKey = '';", set_msg_chunk,
+                         "局部操作弹出的 Toast 不应清空 dismissedStoredMsgKey 导致已关旧错复活")
+        self.assertIn("if (dismissMsgBox()) {\n    e.preventDefault();", popup_js,
+                      "Escape 关闭 Popup 提示时必须 preventDefault，避免关掉整个弹窗")
+        self.assertIn("window.addEventListener('pageshow'", popup_js,
+                      "popup.js pagehide 清理组件后必须配 pageshow persisted 重载守卫")
+        self.assertIn("let loginInFlight = false;", popup_js)
+        self.assertIn("logoutBtn.getAttribute('aria-busy') !== 'true'", popup_js)
+        self.assertIn("res.skipped || res.pending || res.state === 'submitted'", popup_js)
+
+        # --- 3) Options UI & CSS 守卫 ---
+        page_container_block = re.search(r"\.page-container\s*\{([^}]*)\}", options_css)
+        self.assertIsNotNone(page_container_block)
+        self.assertNotIn("z-index", page_container_block.group(1),
+                         ".page-container 不得建 z-index 堆叠上下文把 .toast-container 困在 #uiHoverTip 之下")
+        app_shell_block = re.search(r"\.app-shell\s*\{([^}]*)\}", options_css)
+        self.assertIsNotNone(app_shell_block)
+        self.assertIn("z-index: 1", app_shell_block.group(1))
+        for acc in ("purple", "emerald", "amber", "rose"):
+            self.assertIn(f':root:not([data-theme="light"]) [data-accent="{acc}"]', options_css,
+                          f"@media dark 缺少子代强调色选择器: {acc}")
+        self.assertIn('id="logTimelineDrawer" tabindex="-1"', options_html)
+        self.assertIn("drawerOnInit.setAttribute('tabindex', '-1')", common)
+        self.assertIn(".log-timeline-drawer:focus:not(:focus-visible)", options_css)
+        self.assertIn("else if (lastOnlineState) showToast('外网链路畅通 · 状态已同步', 'ok');", options_js,
+                      "外网拓扑节点刷新后必须依据真实在线态而非固定弹「外网链路畅通」")
+        self.assertEqual(options_js.count("res.skipped || res.pending || res.state === 'submitted'"), 2)
+        self.assertIn("logoutBtn.getAttribute('aria-busy') !== 'true'", options_js)
+        self.assertIn("const partialSaveSeq = {};", options_js)
+
+        # --- 4) clean_history.ps1 & release.yml 守卫 ---
+        self.assertIn(r"[\x22']?", clean_ps1,
+                      "clean_history.ps1 的 $credPat 必须使用 \\x22 避免 PS 5.1 传参剥离双引号")
+        self.assertIn("Invoke-FilterRepo -Mode 'exe' -RepoArgs @('--version')", clean_ps1)
+        self.assertIn("Invoke-FilterRepo -Mode 'module' -RepoArgs @('--version')", clean_ps1)
+        self.assertIn("group: campus-autologin-release-${{ github.ref }}", release_yml)
+
+        # --- 5) Node VM 运行时验证：background.js 双竞态 + content.js 兜底中途 pagehide ---
+        node_script = r"""
+const fs = require('fs');
+const vm = require('vm');
+const path = require('path');
+const assert = require('assert');
+const extDir = process.argv[1];
+
+(async () => {
+  // === Test A: doLogout 不会在 autoLogin 补发 _earlyAbort 后以 canRevertPause=true 重跑 ===
+  {
+    const store = {
+      initialized: true, account: 'u1', password: 'p1', isp: '1',
+      manualLogout: false, logoutResidualOnline: false
+    };
+    let onMsg = null;
+    let chkCount = 0;
+    let releaseLoginFetch = null;
+    const bgSrc = fs.readFileSync(path.join(extDir, 'background.js'), 'utf8');
+    const ctx = {
+      console: { log() {}, warn() {}, error() {} },
+      setTimeout, clearTimeout, Date, Math, Object, String, Number, Array, RegExp, Error, Promise,
+      URLSearchParams, TextDecoder, TextEncoder, Uint8Array,
+      AbortController: class { constructor() { this.signal = {}; } abort() {} },
+      fetch: (url) => {
+        if (url.includes('/drcom/chkstatus')) {
+          chkCount += 1;
+          if (chkCount === 1) {
+            return Promise.resolve({
+              headers: { get: () => 'application/javascript; charset=utf-8' },
+              arrayBuffer: async () => new TextEncoder().encode('dr1001({"result":0});').buffer
+            });
+          }
+          // 后续 chkstatus（补发注销前检查）均模拟网关不可达，触发 _earlyAbort
+          return Promise.reject(new Error('network down'));
+        }
+        if (url.includes('/drcom/login')) {
+          return new Promise((resolve) => {
+            releaseLoginFetch = () => resolve({
+              headers: { get: () => 'application/javascript; charset=utf-8' },
+              arrayBuffer: async () => new TextEncoder().encode('dr1002({"result":1});').buffer
+            });
+          });
+        }
+        return Promise.reject(new Error('unexpected url: ' + url));
+      },
+      chrome: {
+        runtime: {
+          lastError: null,
+          onInstalled: { addListener() {} },
+          onStartup: { addListener() {} },
+          onMessage: { addListener(fn) { onMsg = fn; } }
+        },
+        alarms: { onAlarm: { addListener() {} }, get: async () => null, create: async () => {} },
+        webNavigation: { onCommitted: { addListener() {} }, onErrorOccurred: { addListener() {} } },
+        action: { setBadgeText: async () => {}, setBadgeBackgroundColor: async () => {} },
+        commands: { onCommand: { addListener() {} } },
+        storage: {
+          local: {
+            get: async () => ({ ...store }),
+            set: async (p) => { Object.assign(store, p); }
+          },
+          session: { get: async () => ({}), set: async () => {}, remove: async () => {} }
+        }
+      }
+    };
+    vm.runInNewContext(bgSrc, ctx);
+    const send = (m) => new Promise((r) => onMsg(m, {}, r));
+
+    // 启动登录，等待其停在 /drcom/login
+    const loginP = send({ type: 'login' });
+    while (!releaseLoginFetch) await new Promise((r) => setTimeout(r, 5));
+
+    // 登录在途期间用户点击注销
+    const logoutP = send({ type: 'logout' });
+    await new Promise((r) => setTimeout(r, 20));
+    // 放行登录成功响应：autoLogin 看到 manualLogout=true -> 调 runLogoutOnce() -> 遇网络不可达 _earlyAbort
+    releaseLoginFetch();
+
+    await Promise.all([loginP, logoutP]);
+    assert.strictEqual(store.manualLogout, true, 'doLogout 不得回滚 manualLogout');
+    assert.strictEqual(store.logoutResidualOnline, true, 'doLogout 不得清掉 logoutResidualOnline');
+    assert.strictEqual(chkCount, 2, '不得重复执行第二次 _doLogoutInternal（预期 chkstatus 仅 2 次，实际 ' + chkCount + '）');
+  }
+
+  // === Test B: autoLogin 暂停态在 checkStatus 期间若出现 logoutResidualOnline，不得误清暂停 ===
+  {
+    const store = {
+      initialized: true, account: 'u1', password: 'p1', isp: '1',
+      manualLogout: true, logoutResidualOnline: false
+    };
+    let onAlarm = null;
+    let releaseChk = null;
+    const bgSrc = fs.readFileSync(path.join(extDir, 'background.js'), 'utf8');
+    const ctx = {
+      console: { log() {}, warn() {}, error() {} },
+      setTimeout, clearTimeout, Date, Math, Object, String, Number, Array, RegExp, Error, Promise,
+      URLSearchParams, TextDecoder, TextEncoder, Uint8Array,
+      AbortController: class { constructor() { this.signal = {}; } abort() {} },
+      fetch: () => new Promise((resolve) => {
+        releaseChk = () => resolve({
+          headers: { get: () => 'application/javascript; charset=utf-8' },
+          arrayBuffer: async () => new TextEncoder().encode('dr1001({"result":1});').buffer
+        });
+      }),
+      chrome: {
+        runtime: {
+          lastError: null,
+          onInstalled: { addListener() {} },
+          onStartup: { addListener() {} },
+          onMessage: { addListener() {} }
+        },
+        alarms: { onAlarm: { addListener(fn) { onAlarm = fn; } }, get: async () => null, create: async () => {} },
+        webNavigation: { onCommitted: { addListener() {} }, onErrorOccurred: { addListener() {} } },
+        action: { setBadgeText: async () => {}, setBadgeBackgroundColor: async () => {} },
+        commands: { onCommand: { addListener() {} } },
+        storage: {
+          local: {
+            get: async () => ({ ...store }),
+            set: async (p) => { Object.assign(store, p); }
+          },
+          session: { get: async () => ({}), set: async () => {}, remove: async () => {} }
+        }
+      }
+    };
+    vm.runInNewContext(bgSrc, ctx);
+    onAlarm({ name: 'campus-auto-login' });
+    while (!releaseChk) await new Promise((r) => setTimeout(r, 5));
+    // checkStatus 在途期间，用户点击注销写入了 logoutResidualOnline: true
+    store.logoutResidualOnline = true;
+    releaseChk();
+    await new Promise((r) => setTimeout(r, 40));
+    assert.strictEqual(store.manualLogout, true, 'checkStatus 期间标记残留会话后，autoLogin 不得清除 manualLogout');
+    assert.strictEqual(store.logoutResidualOnline, true);
+  }
+
+  // === Test C: content.js 5s 兜底进入 await checkStatus 后若触发 pagehide，必须取消上报与 HUD ===
+  {
+    const winListeners = {};
+    const reports = [];
+    let hudRemoved = false;
+    let releaseFallbackChk = null;
+    let chkCalls = 0;
+    const fakeBtn = { type: 'button', name: '0MKKey', offsetWidth: 80, offsetHeight: 30, form: null, click() {} };
+    const fakeInput = { type: 'text', value: '', offsetWidth: 120, offsetHeight: 24, form: null, dispatchEvent() {} };
+    const hudNode = { id: 'campus-login-hud', style: {}, setAttribute() {}, parentNode: { removeChild() { hudRemoved = true; } }, lastElementChild: {} };
+
+    const cSrc = fs.readFileSync(path.join(extDir, 'content.js'), 'utf8');
+    const cCtx = {
+      console: { log() {}, warn() {}, error() {} },
+      setTimeout: (fn, ms) => setTimeout(fn, ms === 5000 ? 15 : ms),
+      clearTimeout, setInterval, clearInterval,
+      URLSearchParams, TextDecoder, TextEncoder, Uint8Array, Promise, Date, Math, Object, String, Number, Array, RegExp, Error, Event: function () {},
+      AbortController: class { constructor() { this.signal = {}; } abort() {} },
+      fetch: (url) => {
+        if (url.includes('/drcom/chkstatus')) {
+          chkCalls += 1;
+          if (chkCalls === 1) {
+            return Promise.resolve({
+              headers: { get: () => 'application/javascript; charset=utf-8' },
+              arrayBuffer: async () => new TextEncoder().encode('dr1001({"result":0});').buffer
+            });
+          }
+          // 第 2 次是在 5s 兜底回调内调用的 checkStatus
+          return new Promise((resolve) => {
+            releaseFallbackChk = () => resolve({
+              headers: { get: () => 'application/javascript; charset=utf-8' },
+              arrayBuffer: async () => new TextEncoder().encode('dr1001({"result":1});').buffer
+            });
+          });
+        }
+        return Promise.reject(new Error('unexpected fetch'));
+      },
+      document: {
+        readyState: 'complete',
+        body: { innerText: '', appendChild() {} },
+        head: { appendChild() {} },
+        documentElement: { appendChild() {} },
+        addEventListener() {},
+        createElement: () => ({ id: '', style: {}, setAttribute() {}, lastElementChild: {} }),
+        getElementById: (id) => (id === 'campus-login-hud' ? hudNode : null),
+        querySelector: () => null,
+        querySelectorAll: (sel) => {
+          if (sel.includes('DDDDD') || sel.includes('upass')) return [fakeInput];
+          if (sel.includes('0MKKey')) return [fakeBtn];
+          return [];
+        }
+      },
+      window: null,
+      addEventListener: (ev, fn) => { (winListeners[ev] = winListeners[ev] || []).push(fn); },
+      removeEventListener: (ev, fn) => {
+        if (!winListeners[ev]) return;
+        winListeners[ev] = winListeners[ev].filter((f) => f !== fn);
+      },
+      getComputedStyle: () => ({ visibility: 'visible' }),
+      chrome: {
+        runtime: {
+          lastError: null,
+          sendMessage: (msg, cb) => {
+            if (msg.type === 'status') cb({ online: false, running: false, manualLogout: false });
+            else if (msg.type === 'acquireAuthLock') { const id = 't1'; cb({ ok: true, token: id }); }
+            else if (msg.type === 'contentResult') { reports.push(msg.result); cb && cb({ ok: true }); }
+            else cb && cb({ ok: true });
+          }
+        },
+        storage: {
+          local: { get: (_d, cb) => cb({ account: 'u1', password: 'p1', isp: '1', contentAutoFill: true, manualLogout: false }) }
+        }
+      }
+    };
+    cCtx.window = cCtx;
+    vm.runInNewContext(cSrc, cCtx);
+
+    while (!releaseFallbackChk) await new Promise((r) => setTimeout(r, 5));
+    const reportsBeforeHide = reports.length;
+    // 在 5s 兜底的 await checkStatus() 期间触发 pagehide
+    (winListeners.pagehide || []).slice().forEach((fn) => fn());
+    assert.strictEqual(hudRemoved, true, 'pagehide 期间必须通过 onAbortHide 清理 loading HUD');
+    // 随后异步 fetch 才返回 online=true：因为 settled 已置 true，不得再补报 contentResult
+    releaseFallbackChk();
+    await new Promise((r) => setTimeout(r, 30));
+    assert.strictEqual(reports.length, reportsBeforeHide, 'pagehide 之后滞后完成的兜底探测不得再上报 contentResult');
+  }
+
+  console.log('DEEP_AUDIT_RUNTIME_OK');
+})().catch((e) => { console.error(e); process.exit(1); });
+"""
+        res = subprocess.run(
+            ["node", "-e", node_script, EXT_DIR],
+            capture_output=True, text=True, encoding="utf-8", timeout=30
+        )
+        self.assertEqual(res.returncode, 0, f"深度审计运行时回归失败:\n{res.stderr}\n{res.stdout}")
+        self.assertIn("DEEP_AUDIT_RUNTIME_OK", res.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

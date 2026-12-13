@@ -9,7 +9,7 @@ permissions:
   contents: write
 
 concurrency:
-  group: campus-autologin-release
+  group: campus-autologin-release-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:

@@ -653,8 +653,12 @@ function refreshStatus(cb) {
 
     const logoutBtn = $('btnLogoutNow');
     if (logoutBtn) {
-      logoutBtn.disabled = !res.online;
-      if (!res.online) logoutConfirmBtn.reset();
+      if (!res.online) {
+        logoutBtn.disabled = true;
+        logoutConfirmBtn.reset();
+      } else if (logoutBtn.getAttribute('aria-busy') !== 'true') {
+        logoutBtn.disabled = false;
+      }
     }
 
     updateTopology(res);
@@ -1032,7 +1036,8 @@ $('form').addEventListener('submit', (e) => {
         triggerHeroRipple();
         lastOnlineState = true;
       }
-      showToast(res.message || '配置已生效', res.skipped ? 'info' : (res.ok ? 'ok' : 'err'));
+      const saveLoginKind = (res.skipped || res.pending || res.state === 'submitted') ? 'info' : (res.ok ? 'ok' : 'err');
+      showToast(res.message || '配置已生效', saveLoginKind);
       refreshStatus();
     });
   });
@@ -1079,7 +1084,8 @@ $('btnLoginNow').addEventListener('click', () => {
       triggerHeroRipple();
       lastOnlineState = true;
     }
-    showToast(res.message || '登录请求完成', res.skipped ? 'info' : (res.ok ? 'ok' : 'err'));
+    const nowLoginKind = (res.skipped || res.pending || res.state === 'submitted') ? 'info' : (res.ok ? 'ok' : 'err');
+    showToast(res.message || '登录请求完成', nowLoginKind);
     refreshStatus();
   });
 });
@@ -1175,8 +1181,11 @@ bindInteractiveNode($('topoNodeGateway'), () => {
 
 bindInteractiveNode($('topoNodeInternet'), () => {
   if ($('statusWidget')?.classList.contains('hero-on')) {
-    refreshStatus((ok) => showToast(ok ? '外网链路畅通 · 状态已同步' : '后台未响应，无法刷新外网状态',
-      ok ? 'ok' : 'err'));
+    refreshStatus((ok) => {
+      if (!ok) showToast('后台未响应，无法刷新外网状态', 'err');
+      else if (lastOnlineState) showToast('外网链路畅通 · 状态已同步', 'ok');
+      else showToast('网络与认证状态已更新', 'info');
+    });
   } else if (lastUnparseableState) {
     // 处于未识别的强制门户网络：与提示文案一致，只刷新状态，不向非校园网发送登录凭据
     refreshStatus((ok) => showToast(ok ? '网络与认证状态已更新' : '后台未响应，状态未更新',
@@ -1505,20 +1514,22 @@ $('adaptive')?.addEventListener('change', () => {
 });
 
 // --- 下拉框与运营商改动即时保存 ---
+const partialSaveSeq = {};
 ['intervalMin', 'offlineIntervalMin'].forEach((id) => {
   const el = $(id);
   if (el) {
     el.addEventListener('change', () => {
-      const parsed = parseFloat(el.value);
+      const nextValue = el.value;
+      const parsed = parseFloat(nextValue);
       const val = Number.isFinite(parsed) ? parsed : DEFAULTS[id];
-      const prevValue = el.dataset.savedValue;
+      const seq = (partialSaveSeq[id] = (partialSaveSeq[id] || 0) + 1);
       updatePolicySummaryPill();
       savePartialSetting({ [id]: val }, (ok) => {
         if (ok) {
-          el.dataset.savedValue = el.value;
-          showToast('参数已自动保存并生效。', 'ok');
-        } else if (prevValue !== undefined) {
-          el.value = prevValue;
+          if (el.dataset) el.dataset.savedValue = nextValue;
+          if (seq === partialSaveSeq[id]) showToast('参数已自动保存并生效。', 'ok');
+        } else if (seq === partialSaveSeq[id] && el.dataset && el.dataset.savedValue !== undefined) {
+          el.value = el.dataset.savedValue;
           syncCustomSelect(el);
           updatePolicySummaryPill();
         }
@@ -1528,14 +1539,17 @@ $('adaptive')?.addEventListener('change', () => {
 });
 
 $('isp')?.addEventListener('change', () => {
+  const sel = $('isp');
+  const nextValue = sel.value;
+  const seq = (partialSaveSeq.isp = (partialSaveSeq.isp || 0) + 1);
   syncIspQuickPills();
   // 切换运营商后与弹窗保持一致，清除凭据降频标记以恢复正常重试节奏
-  savePartialSetting({ isp: $('isp').value, authError: false }, (ok) => {
+  savePartialSetting({ isp: nextValue, authError: false }, (ok) => {
     if (ok) {
-      if ($('isp')) $('isp').dataset.savedValue = $('isp').value;
-      showToast('运营商已保存并生效。', 'ok');
-    } else if ($('isp') && $('isp').dataset.savedValue !== undefined) {
-      $('isp').value = $('isp').dataset.savedValue;
+      if (sel.dataset) sel.dataset.savedValue = nextValue;
+      if (seq === partialSaveSeq.isp) showToast('运营商已保存并生效。', 'ok');
+    } else if (seq === partialSaveSeq.isp && sel.dataset && sel.dataset.savedValue !== undefined) {
+      sel.value = sel.dataset.savedValue;
       syncCustomSelect('isp');
       syncIspQuickPills();
     }

@@ -896,6 +896,8 @@ async function doLogin(settings) {
 let logoutInFlight = null;
 let doLogoutInFlight = null;
 let lastLogoutResult = null;
+let lastLogoutAttemptResult = null;
+let logoutAttemptSeq = 0;
 let lastLogoutAt = 0;
 // 注销结果只在「认证状态未变化」的短窗口内可复用。注销/手动登录/设置重置
 // 都会推进 authStateEpoch；若只按时间窗复用，用户注销→3 秒内重新登录→再注销
@@ -915,7 +917,9 @@ function runLogoutOnce(opts) {
   if (hasReusableLogoutResult()) {
     return Promise.resolve(lastLogoutResult);
   }
+  logoutAttemptSeq += 1;
   logoutInFlight = _doLogoutInternal(opts).then((res) => {
+    lastLogoutAttemptResult = res;
     if (!res || !res._earlyAbort) {
       lastLogoutResult = res;
       lastLogoutAt = Date.now();
@@ -954,11 +958,20 @@ async function doLogout() {
     lastPersistedStreak = 0;
 
     // 若当前有登录认证在进行中，等待登录检测到 manualLogout 后主动让出退出（最多等待 3 秒）
+    const attemptBeforeWait = logoutAttemptSeq;
     if (activeAuthOp) {
       const t0 = Date.now();
       while (activeAuthOp && activeAuthOp !== 'logout' && Date.now() - t0 < 3000) {
         await new Promise((r) => setTimeout(r, 50));
       }
+    }
+
+    // 等待期间 autoLogin 已经按 manualLogout 补发过一次注销（即使刚结束且 activeAuthOp 已释放，
+    // 或因网络不可达走了 _earlyAbort 未写入缓存）：直接复用该次结果，绝不能再用
+    // canRevertPause=true 重跑一遍把 manualLogout / logoutResidualOnline 回滚掉。
+    if (logoutAttemptSeq !== attemptBeforeWait) {
+      if (logoutInFlight) return logoutInFlight;
+      if (lastLogoutAttemptResult) return lastLogoutAttemptResult;
     }
 
     if (activeAuthOp && activeAuthOp !== 'logout') {
@@ -1279,19 +1292,24 @@ async function autoLogin(trigger, manual) {
       return { ok: true, online: false, skipped: true, paused: true,
                message: '已手动注销，自动登录已暂停', time: nowText() };
     }
-    if (paused && settings.logoutResidualOnline) {
-      await updateConnState(st);
-      console.log(tag + '注销暂停中（检测到注销前残留会话仍在线，保持暂停）');
-      await ensureAlarm();
-      return { ok: true, online: true, skipped: true, paused: true,
-               message: '已手动注销（当前会话仍在，自动登录已暂停）', time: nowText() };
-    }
     if (paused) {
-      authStateEpoch += 1;
-      unreachableStreak = 0;
-      lastPersistedStreak = 0;
-      await setState({ manualLogout: false, logoutResidualOnline: false, unreachableStreak: 0 });
-      console.log(tag + '检测到已在线（用户可能自行登录），自动恢复守护');
+      // checkStatus 最长耗时 8 秒；期间用户可能刚点过注销（logoutClaiming=true
+      // 或已落盘 logoutResidualOnline=true），不能用探测前的旧 settings 快照误清暂停态。
+      const latestPaused = await getSettings();
+      if (logoutClaiming || latestPaused.logoutResidualOnline) {
+        await updateConnState(st);
+        console.log(tag + '注销暂停中（检测到注销前残留会话仍在线，保持暂停）');
+        await ensureAlarm();
+        return { ok: true, online: true, skipped: true, paused: true,
+                 message: '已手动注销（当前会话仍在，自动登录已暂停）', time: nowText() };
+      }
+      if (latestPaused.manualLogout) {
+        authStateEpoch += 1;
+        unreachableStreak = 0;
+        lastPersistedStreak = 0;
+        await setState({ manualLogout: false, logoutResidualOnline: false, unreachableStreak: 0 });
+        console.log(tag + '检测到已在线（用户可能自行登录），自动恢复守护');
+      }
     }
 
     await updateConnState(st);
