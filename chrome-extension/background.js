@@ -944,6 +944,10 @@ async function doLogout() {
 
   logoutClaiming = true;
   doLogoutInFlight = (async () => {
+    // 必须在第一个 await（特别是 setState({ manualLogout: true })）之前快照注销序号：
+    // 否则在 await setState 期间，在途的 autoLogin 就可能读到 manualLogout=true 并立刻
+    // 调起 runLogoutOnce() 推进 logoutAttemptSeq，导致后续快照失真、重复执行注销。
+    const attemptBeforeWait = logoutAttemptSeq;
     await hydrateState();
     // SW 冷启动后内存里没有 activeAuthOp，但 session storage 里可能还有页面标签持有的认证锁：
     // 必须先恢复，否则下面的「让出等待 / 占用者」分支全被跳过，会与页面登录并发。
@@ -958,7 +962,6 @@ async function doLogout() {
     lastPersistedStreak = 0;
 
     // 若当前有登录认证在进行中，等待登录检测到 manualLogout 后主动让出退出（最多等待 3 秒）
-    const attemptBeforeWait = logoutAttemptSeq;
     if (activeAuthOp) {
       const t0 = Date.now();
       while (activeAuthOp && activeAuthOp !== 'logout' && Date.now() - t0 < 3000) {

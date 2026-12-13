@@ -5931,6 +5931,12 @@ console.log('REFRESH_CALLBACKS_OK');
         self.assertEqual(options_js.count("res.skipped || res.pending || res.state === 'submitted'"), 2)
         self.assertIn("logoutBtn.getAttribute('aria-busy') !== 'true'", options_js)
         self.assertIn("const partialSaveSeq = {};", options_js)
+        logout_fn = bg[bg.index("async function doLogout()"):]
+        self.assertLess(
+            logout_fn.index("const attemptBeforeWait = logoutAttemptSeq;"),
+            logout_fn.index("await hydrateState();"),
+            "attemptBeforeWait 必须在第一个 await（特别是 setState）之前快照"
+        )
 
         # --- 4) clean_history.ps1 & release.yml 守卫 ---
         self.assertIn(r"[\x22']?", clean_ps1,

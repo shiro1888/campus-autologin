@@ -217,6 +217,7 @@ const themeManager = createThemeManager({
 // 已抽象为全局通用组件，定义于 common.js。
 
 let savedCredentials = { account: '', password: '' };
+const partialSaveSeq = {};
 
 /** 清除单个表单字段的校验失败高亮与错误提示 */
 function clearFieldError(id) {
@@ -278,15 +279,20 @@ function load() {
 
     pickClosest('intervalMin', s.intervalMin === undefined ? DEFAULTS.intervalMin : s.intervalMin);
     pickClosest('offlineIntervalMin', s.offlineIntervalMin === undefined ? DEFAULTS.offlineIntervalMin : s.offlineIntervalMin);
-    // 记录已落盘的档位值，供局部保存失败时回滚控件（避免 UI 显示新值、存储仍是旧值）。
-    if ($('intervalMin')) $('intervalMin').dataset.savedValue = $('intervalMin').value;
-    if ($('offlineIntervalMin')) $('offlineIntervalMin').dataset.savedValue = $('offlineIntervalMin').value;
-    if ($('isp')) $('isp').dataset.savedValue = $('isp').value;
+    // 记录已落盘的档位值并推进保存序号，供局部保存失败时回滚控件且防止旧异步回调回滚新载入值。
+    ['intervalMin', 'offlineIntervalMin', 'isp'].forEach((k) => {
+      partialSaveSeq[k] = (partialSaveSeq[k] || 0) + 1;
+      if ($(k) && $(k).dataset) $(k).dataset.savedValue = $(k).value;
+    });
 
     $('adaptive').checked = s.adaptive !== false;
     $('autoOnStartup').checked = s.autoOnStartup !== false;
     $('contentAutoFill').checked = s.contentAutoFill !== false;
     $('instantTrigger').checked = s.instantTrigger !== false;
+    ['adaptive', 'autoOnStartup', 'contentAutoFill', 'instantTrigger'].forEach((k) => {
+      partialSaveSeq[k] = (partialSaveSeq[k] || 0) + 1;
+      if ($(k) && $(k).dataset) $(k).dataset.savedChecked = $(k).checked ? '1' : '0';
+    });
     syncOfflineRow();
     updatePolicySummaryPill();
     setDirtyState(false);
@@ -737,6 +743,14 @@ function save(cb) {
       return;
     }
     savedCredentials = { account: data.account, password: data.password };
+    ['intervalMin', 'offlineIntervalMin', 'isp'].forEach((k) => {
+      partialSaveSeq[k] = (partialSaveSeq[k] || 0) + 1;
+      if ($(k) && $(k).dataset) $(k).dataset.savedValue = $(k).value;
+    });
+    ['adaptive', 'autoOnStartup', 'contentAutoFill', 'instantTrigger'].forEach((k) => {
+      partialSaveSeq[k] = (partialSaveSeq[k] || 0) + 1;
+      if ($(k) && $(k).dataset) $(k).dataset.savedChecked = $(k).checked ? '1' : '0';
+    });
     setDirtyState(false);
     updatePolicySummaryPill();
     syncIspQuickPills();
@@ -1469,6 +1483,7 @@ chrome.storage.onChanged.addListener((onOptionsStorageChanged = (changes, area) 
     const sel = $('isp');
     const raw = String(changes.isp.newValue);
     const next = ['1', '2', '3', '4'].indexOf(raw) !== -1 ? raw : '1';
+    partialSaveSeq.isp = (partialSaveSeq.isp || 0) + 1;
     if (sel && sel.dataset) sel.dataset.savedValue = next;
     if (sel && sel.value !== next) {
       sel.value = next;
@@ -1487,34 +1502,50 @@ $('password')?.addEventListener('input', () => clearFieldError('password'));
   const el = $(id);
   if (el) {
     el.addEventListener('change', () => {
-      const prevChecked = !el.checked;
-      savePartialSetting({ [id]: !!el.checked }, (ok) => {
-        if (ok) showToast('设置已自动保存。', 'ok');
-        else el.checked = prevChecked;   // 落盘失败：恢复开关到保存前的状态
+      const nextChecked = !!el.checked;
+      const seq = (partialSaveSeq[id] = (partialSaveSeq[id] || 0) + 1);
+      savePartialSetting({ [id]: nextChecked }, (ok) => {
+        if (ok) {
+          if (el.dataset) el.dataset.savedChecked = nextChecked ? '1' : '0';
+          if (seq === partialSaveSeq[id]) showToast('设置已自动保存。', 'ok');
+        } else if (seq === partialSaveSeq[id]) {
+          // 落盘失败：恢复开关到最后一次已落盘状态
+          el.checked = (el.dataset && el.dataset.savedChecked !== undefined)
+            ? (el.dataset.savedChecked === '1')
+            : !nextChecked;
+        }
       });
     });
   }
 });
 
 $('adaptive')?.addEventListener('change', () => {
-  const prevChecked = !$('adaptive').checked;
+  const el = $('adaptive');
+  const nextChecked = !!el.checked;
+  const seq = (partialSaveSeq.adaptive = (partialSaveSeq.adaptive || 0) + 1);
   syncOfflineRow();
   updatePolicySummaryPill();
-  savePartialSetting({ adaptive: !!$('adaptive').checked }, (ok) => {
+  savePartialSetting({ adaptive: nextChecked }, (ok) => {
     if (!ok) {
-      $('adaptive').checked = prevChecked;
-      syncOfflineRow();
-      updatePolicySummaryPill();
+      if (seq === partialSaveSeq.adaptive) {
+        el.checked = (el.dataset && el.dataset.savedChecked !== undefined)
+          ? (el.dataset.savedChecked === '1')
+          : !nextChecked;
+        syncOfflineRow();
+        updatePolicySummaryPill();
+      }
       return;
     }
-    showToast($('adaptive').checked
-      ? `已启用自适应重连加速（掉线重试：${fmt($('offlineIntervalMin').value)}）`
-      : '已关闭自适应加速，统一使用常规间隔。', 'ok');
+    if (el.dataset) el.dataset.savedChecked = nextChecked ? '1' : '0';
+    if (seq === partialSaveSeq.adaptive) {
+      showToast(el.checked
+        ? `已启用自适应重连加速（掉线重试：${fmt($('offlineIntervalMin').value)}）`
+        : '已关闭自适应加速，统一使用常规间隔。', 'ok');
+    }
   });
 });
 
 // --- 下拉框与运营商改动即时保存 ---
-const partialSaveSeq = {};
 ['intervalMin', 'offlineIntervalMin'].forEach((id) => {
   const el = $(id);
   if (el) {
