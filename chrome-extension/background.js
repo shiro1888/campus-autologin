@@ -1279,6 +1279,9 @@ async function autoLogin(trigger, manual) {
     }
 
     // 2) 状态检查（每次巡检只查一次，暂停态的判定也复用这次结果）
+    // 记录检查前的认证纪元：若探测期间注销成功/登录成功，authStateEpoch 会推进，
+    // 此时的 st 已是旧世界快照，不能据此清除 manualLogout。
+    const epochBeforeCheck = authStateEpoch;
     const st = await checkStatus();
 
     // 3) 注销暂停判定。若暂停中却探测到「已在线」，且并非注销后原会话残留，
@@ -1297,9 +1300,11 @@ async function autoLogin(trigger, manual) {
     }
     if (paused) {
       // checkStatus 最长耗时 8 秒；期间用户可能刚点过注销（logoutClaiming=true
-      // 或已落盘 logoutResidualOnline=true），不能用探测前的旧 settings 快照误清暂停态。
+      // 或已落盘 logoutResidualOnline=true），也不能让探测前的旧 settings 误清暂停态。
+      // epoch 变化说明探测期间发生过注销/登录等认证状态切换：此时 st.online 可能是
+      // 注销前的旧快照，若照常走「用户自行重登」自愈会把刚完成的注销悄悄撤销。
       const latestPaused = await getSettings();
-      if (logoutClaiming || latestPaused.logoutResidualOnline) {
+      if (logoutClaiming || authStateEpoch !== epochBeforeCheck || latestPaused.logoutResidualOnline) {
         await updateConnState(st);
         console.log(tag + '注销暂停中（检测到注销前残留会话仍在线，保持暂停）');
         await ensureAlarm();

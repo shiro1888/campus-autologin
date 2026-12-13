@@ -3889,6 +3889,36 @@ if (elements.panelCredentials.hidden !== false || elements.panelAutomation.hidde
     elements.account._focused !== true) {
   throw new Error('Submit without credentials should auto-switch to credentials panel and focus account');
 }
+
+// 4. 并发局部保存：更早的成功回调晚到时，不得把 dataset.savedValue 覆盖回旧值，
+//    否则后续保存失败会回滚到更早的状态。
+const pendingSets = [];
+sandbox.chrome.storage.local.set = (payload, cb) => { pendingSets.push({ payload, cb }); };
+sandbox.chrome.runtime.lastError = null;
+const iv = elements.intervalMin;
+iv.value = '0.5';
+iv._fire('change');
+iv.value = '1';
+iv._fire('change');
+if (pendingSets.length !== 2) {
+  throw new Error('Expected 2 pending interval saves, got ' + pendingSets.length);
+}
+pendingSets[1].cb();  // 最新一次成功
+if (iv.dataset.savedValue !== '1') {
+  throw new Error('Newest success should record savedValue=1, got ' + iv.dataset.savedValue);
+}
+pendingSets[0].cb();  // 过期成功，必须被忽略
+if (iv.dataset.savedValue !== '1') {
+  throw new Error('Stale success overwrote savedValue: ' + iv.dataset.savedValue);
+}
+iv.value = '2';
+iv._fire('change');
+sandbox.chrome.runtime.lastError = { message: 'quota' };
+pendingSets[2].cb();
+sandbox.chrome.runtime.lastError = null;
+if (iv.value !== '1') {
+  throw new Error('Failed save must roll back to last persisted value 1, got ' + iv.value);
+}
 console.log('SIDEBAR_NAV_OK');
 """
         res = subprocess.run(
@@ -4699,6 +4729,31 @@ function mkResp(body) {{
     const r = await env.ctx.autoLogin('定时', false);
     assert.strictEqual(r.skipped, true, '配置在检测期间变更时应跳过本轮登录');
     assert.strictEqual(loginCalls, 0, '不得使用旧密码快照发起登录');
+  }}
+
+  // 6. 暂停态残留在线时，checkStatus 期间注销成功 -> 不得用旧在线快照清除 manualLogout
+  {{
+    let firstChk = true;
+    let env;
+    env = createBgEnv({{ connState: 'online', manualLogout: true, logoutResidualOnline: true }}, (url) => {{
+      if (url.includes('/drcom/chkstatus')) {{
+        if (firstChk) {{
+          firstChk = false;
+          // 模拟用户在这轮 checkStatus 期间注销成功：落盘并推进认证纪元，
+          // 但本次响应仍是注销前的「在线」旧快照。
+          env.storage.manualLogout = true;
+          env.storage.logoutResidualOnline = false;
+          vm.runInContext('authStateEpoch += 1', env.ctx);
+          return mkResp('dr1001({{"result":1}})');
+        }}
+        return mkResp('dr1001({{"result":0}})');
+      }}
+      return mkResp('dr1003({{"result":1}})');
+    }});
+    const r = await env.ctx.autoLogin('定时', false);
+    assert.strictEqual(env.storage.manualLogout, true,
+      '检查期间注销成功时，不得因旧在线快照把 manualLogout 清掉');
+    assert.strictEqual(r.skipped, true, '应保持暂停并跳过本轮');
   }}
 }})().catch((e) => {{ console.error(e); process.exit(1); }});
 """

@@ -1506,8 +1506,12 @@ $('password')?.addEventListener('input', () => clearFieldError('password'));
       const seq = (partialSaveSeq[id] = (partialSaveSeq[id] || 0) + 1);
       savePartialSetting({ [id]: nextChecked }, (ok) => {
         if (ok) {
-          if (el.dataset) el.dataset.savedChecked = nextChecked ? '1' : '0';
-          if (seq === partialSaveSeq[id]) showToast('设置已自动保存。', 'ok');
+          // 只有仍是最后一次操作时才更新「已落盘值」：更早的成功回调若晚到，
+          // 不能把 dataset 覆盖回旧值，否则下一次失败回滚会退到更早的状态。
+          if (seq === partialSaveSeq[id]) {
+            if (el.dataset) el.dataset.savedChecked = nextChecked ? '1' : '0';
+            showToast('设置已自动保存。', 'ok');
+          }
         } else if (seq === partialSaveSeq[id]) {
           // 落盘失败：恢复开关到最后一次已落盘状态
           el.checked = (el.dataset && el.dataset.savedChecked !== undefined)
@@ -1536,8 +1540,8 @@ $('adaptive')?.addEventListener('change', () => {
       }
       return;
     }
-    if (el.dataset) el.dataset.savedChecked = nextChecked ? '1' : '0';
     if (seq === partialSaveSeq.adaptive) {
+      if (el.dataset) el.dataset.savedChecked = nextChecked ? '1' : '0';
       showToast(el.checked
         ? `已启用自适应重连加速（掉线重试：${fmt($('offlineIntervalMin').value)}）`
         : '已关闭自适应加速，统一使用常规间隔。', 'ok');
@@ -1557,8 +1561,10 @@ $('adaptive')?.addEventListener('change', () => {
       updatePolicySummaryPill();
       savePartialSetting({ [id]: val }, (ok) => {
         if (ok) {
-          if (el.dataset) el.dataset.savedValue = nextValue;
-          if (seq === partialSaveSeq[id]) showToast('参数已自动保存并生效。', 'ok');
+          if (seq === partialSaveSeq[id]) {
+            if (el.dataset) el.dataset.savedValue = nextValue;
+            showToast('参数已自动保存并生效。', 'ok');
+          }
         } else if (seq === partialSaveSeq[id] && el.dataset && el.dataset.savedValue !== undefined) {
           el.value = el.dataset.savedValue;
           syncCustomSelect(el);
@@ -1577,8 +1583,10 @@ $('isp')?.addEventListener('change', () => {
   // 切换运营商后与弹窗保持一致，清除凭据降频标记以恢复正常重试节奏
   savePartialSetting({ isp: nextValue, authError: false }, (ok) => {
     if (ok) {
-      if (sel.dataset) sel.dataset.savedValue = nextValue;
-      if (seq === partialSaveSeq.isp) showToast('运营商已保存并生效。', 'ok');
+      if (seq === partialSaveSeq.isp) {
+        if (sel.dataset) sel.dataset.savedValue = nextValue;
+        showToast('运营商已保存并生效。', 'ok');
+      }
     } else if (seq === partialSaveSeq.isp && sel.dataset && sel.dataset.savedValue !== undefined) {
       sel.value = sel.dataset.savedValue;
       syncCustomSelect('isp');
