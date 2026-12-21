@@ -1438,10 +1438,13 @@ if ($('btnImportConfig') && $('importFileInput')) {
         if (data.password !== undefined && toSave.password === undefined) {
           throw new Error('password 字段格式不对（应为字符串）');
         }
-        // isp 只接受四个合法档位。非法值（手改 / 恶意构造的字符串）若流入
-        // content.js 会拼进 CSS 选择器直接抛异常，把自动填单整条链路炸断。
+        // isp 只接受四个合法档位（字符串或有限数字，拒绝 ["1"] 等可被 String() 强转的数组/对象）。
+        // 非法值若流入 content.js 可能破坏运营商匹配与认证参数。
         if (data.isp !== undefined) {
-          const ispVal = String(data.isp);
+          if (typeof data.isp !== 'string' && !(typeof data.isp === 'number' && Number.isFinite(data.isp))) {
+            throw new Error('isp 只能为 1-4（校园/电信/联通/其他）');
+          }
+          const ispVal = String(data.isp).trim();
           if (['1', '2', '3', '4'].indexOf(ispVal) === -1) {
             throw new Error('isp 只能为 1-4（校园/电信/联通/其他）');
           }
@@ -1461,10 +1464,14 @@ if ($('btnImportConfig') && $('importFileInput')) {
         if (data.offlineIntervalMin !== undefined) {
           toSave.offlineIntervalMin = snapToPresetValue('offlineIntervalMin', parseImportedNum(data.offlineIntervalMin, 'offlineIntervalMin'));
         }
-        if (data.adaptive !== undefined) toSave.adaptive = !!data.adaptive;
-        if (data.autoOnStartup !== undefined) toSave.autoOnStartup = !!data.autoOnStartup;
-        if (data.contentAutoFill !== undefined) toSave.contentAutoFill = !!data.contentAutoFill;
-        if (data.instantTrigger !== undefined) toSave.instantTrigger = !!data.instantTrigger;
+        // 开关类字段必须严格为布尔值：若用 !! 强转，手改 JSON 里的 "false" / [] 会被静默当成 true。
+        ['adaptive', 'autoOnStartup', 'contentAutoFill', 'instantTrigger'].forEach((k) => {
+          if (data[k] === undefined) return;
+          if (typeof data[k] !== 'boolean') {
+            throw new Error(`${k} 字段格式不对（应为 true 或 false）`);
+          }
+          toSave[k] = data[k];
+        });
 
         if (Object.keys(toSave).length === 0) {
           throw new Error('未找到可导入的有效配置字段（如 account/password/isp/intervalMin 等）');

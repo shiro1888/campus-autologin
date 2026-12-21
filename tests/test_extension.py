@@ -6442,6 +6442,155 @@ process.exit(0);
         self.assertEqual(res.returncode, 0, f"ISP 自写回归测试失败:\n{res.stderr}\n{res.stdout}")
         self.assertIn("ISP_SELF_WRITE_OK", res.stdout)
 
+    def test_options_import_strict_type_validation(self):
+        """配置导入必须严格校验 isp 与布尔开关类型，防止 ["1"] / "false" 被静默强转。"""
+        import subprocess
+        node_script = r"""
+const fs = require('fs');
+const vm = require('vm');
+const path = require('path');
+const assert = require('assert');
+const extDir = process.argv[1];
+
+function mkEl(id = '', tag = 'div') {
+  const listeners = {};
+  const attrs = {};
+  const classes = new Set();
+  return {
+    id, tagName: tag.toUpperCase(), value: '1', checked: true, disabled: false, hidden: false,
+    textContent: '', innerHTML: '', dataset: {},
+    options: [
+      { value: '1', textContent: '校园' },
+      { value: '2', textContent: '电信' },
+      { value: '3', textContent: '联通' },
+      { value: '4', textContent: '其他' }
+    ],
+    selectedIndex: 0, style: { setProperty() {}, removeProperty() {} }, tabIndex: 0,
+    files: [],
+    classList: {
+      add: (...cs) => cs.forEach((c) => classes.add(c)),
+      remove: (...cs) => cs.forEach((c) => classes.delete(c)),
+      toggle: (c, f) => { const on = f === undefined ? !classes.has(c) : !!f; on ? classes.add(c) : classes.delete(c); return on; },
+      contains: (c) => classes.has(c)
+    },
+    addEventListener: (t, fn) => { (listeners[t] = listeners[t] || []).push(fn); },
+    removeEventListener: (t, fn) => { if (listeners[t]) listeners[t] = listeners[t].filter((f) => f !== fn); },
+    _fire: (t, ev) => { (listeners[t] || []).forEach((fn) => fn(ev || { target: null, preventDefault() {}, stopPropagation() {} })); },
+    setAttribute: (k, v) => { attrs[k] = String(v); },
+    getAttribute: (k) => (k in attrs ? attrs[k] : null),
+    hasAttribute: (k) => (k in attrs),
+    removeAttribute: (k) => { delete attrs[k]; },
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    appendChild() {}, remove() {}, focus() {}, closest: () => null, contains: () => false,
+    getBoundingClientRect: () => ({ top: 0, left: 0, bottom: 20, right: 20, width: 20, height: 20 })
+  };
+}
+
+const elements = {};
+['isp', 'intervalMin', 'offlineIntervalMin', 'adaptive', 'autoOnStartup', 'contentAutoFill',
+ 'instantTrigger', 'account', 'password', 'form', 'btnSave', 'btnSaveText', 'btnCheckStatus',
+ 'btnLoginNow', 'btnLogoutNow', 'btnResetDefaults', 'btnExportConfig', 'btnImportConfig',
+ 'importFileInput', 'toastContainer', 'dockSyncStatus', 'stPolicyPill', 'ispQuickPills',
+ 'ver', 'stPill', 'stOnline', 'stIp', 'stMac', 'stTime', 'stStime', 'stPing', 'stFlow',
+ 'stFlowDetail', 'stLast'].forEach((id) => { elements[id] = mkEl(id); });
+elements.intervalMin.options = [{ value: '0.16666666666666666', textContent: '10 秒' }, { value: '1', textContent: '1 分钟' }];
+elements.offlineIntervalMin.options = [{ value: '0.016666666666666666', textContent: '1 秒' }];
+
+const savedPayloads = [];
+let lastFileText = '';
+const capturedToasts = [];
+
+function FakeFileReader() {
+  this.onload = null;
+  this.onerror = null;
+  this.readAsText = () => {
+    if (this.onload) this.onload({ target: { result: lastFileText } });
+  };
+}
+
+const sandbox = {
+  console, setTimeout: () => 1, clearTimeout() {}, setInterval: () => 1, clearInterval() {},
+  requestAnimationFrame: (fn) => { fn(); return 1; }, cancelAnimationFrame() {},
+  FileReader: FakeFileReader,
+  Date, Math, Object, String, Number, Array, RegExp, Error, Promise, Set, Map, JSON, parseFloat, parseInt, isNaN,
+  Event: function (t) { this.type = t; },
+  document: {
+    documentElement: mkEl('html', 'html'),
+    body: mkEl('body', 'body'),
+    visibilityState: 'visible',
+    activeElement: null,
+    getElementById: (id) => elements[id] || null,
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    createElement: (tag) => mkEl('', tag),
+    createElementNS: () => mkEl('', 'svg'),
+    addEventListener() {}, removeEventListener() {}, contains: () => true
+  },
+  window: {
+    innerWidth: 1280, innerHeight: 800,
+    matchMedia: () => ({ matches: false, addEventListener() {} }),
+    addEventListener() {}, removeEventListener() {}, open() {}, close() {}, confirm: () => false,
+    location: { hash: '' }, history: { replaceState() {} }
+  },
+  navigator: { platform: 'Win32', userAgent: 'Chrome' },
+  Element: function () {},
+  chrome: {
+    storage: {
+      local: {
+        get: (arg, cb) => cb && cb(arg && typeof arg === 'object' ? { ...arg } : {}),
+        set: (patch, cb) => { savedPayloads.push(patch); cb && cb(); }
+      },
+      onChanged: { addListener() {} }
+    },
+    runtime: {
+      getManifest: () => ({ version: '1.0.0' }), getURL: () => '', lastError: null,
+      sendMessage: (_m, cb) => cb && cb({ reachable: false, online: false })
+    }
+  }
+};
+sandbox.window.document = sandbox.document;
+vm.createContext(sandbox);
+vm.runInContext(fs.readFileSync(path.join(extDir, 'common.js'), 'utf8'), sandbox);
+vm.runInContext(fs.readFileSync(path.join(extDir, 'options.js'), 'utf8'), sandbox);
+vm.runInContext('toastManager.show = (t, k) => { __cap.push([t, k]); };', Object.assign(sandbox, { __cap: capturedToasts }));
+
+function runImport(jsonText) {
+  savedPayloads.length = 0;
+  capturedToasts.length = 0;
+  lastFileText = jsonText;
+  elements.importFileInput._fire('change', { target: { files: [{ size: jsonText.length }] } });
+}
+
+// 1) 非法数组 isp ["1"] 必须拒绝且不落盘
+runImport('{"isp":["1"]}');
+assert.strictEqual(savedPayloads.length, 0, 'isp=["1"] 必须拒绝导入');
+assert.ok(capturedToasts.some(([, k]) => k === 'err'), 'isp=["1"] 应提示错误');
+
+// 2) 非法字符串布尔 "false" 必须拒绝且不强转为 true
+for (const key of ['adaptive', 'autoOnStartup', 'contentAutoFill', 'instantTrigger']) {
+  runImport(JSON.stringify({ [key]: 'false' }));
+  assert.strictEqual(savedPayloads.length, 0, key + '="false" 必须拒绝导入');
+  assert.ok(capturedToasts.some(([, k]) => k === 'err'), key + '="false" 应提示错误');
+}
+
+// 3) 合法带 BOM 配置（含数字 account/isp 与真实 false 布尔值）应正常导入
+runImport('\uFEFF{"account":13800000000,"isp":2,"adaptive":false,"instantTrigger":true}');
+assert.strictEqual(savedPayloads.length, 1, '合法配置应正常导入并写盘一次');
+assert.strictEqual(savedPayloads[0].account, '13800000000');
+assert.strictEqual(savedPayloads[0].isp, '2');
+assert.strictEqual(savedPayloads[0].adaptive, false);
+assert.strictEqual(savedPayloads[0].instantTrigger, true);
+
+console.log('IMPORT_STRICT_OK');
+"""
+        res = subprocess.run(
+            ["node", "-e", node_script, EXT_DIR],
+            capture_output=True, text=True, encoding="utf-8", timeout=20
+        )
+        self.assertEqual(res.returncode, 0, f"配置导入严格校验测试失败:\n{res.stderr}\n{res.stdout}")
+        self.assertIn("IMPORT_STRICT_OK", res.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()
