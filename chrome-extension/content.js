@@ -692,7 +692,11 @@
                 stopHeartbeat();
               }
             });
-          } catch (e) {}
+          } catch (e) {
+            // 扩展上下文失效等同步异常：停止无效心跳并标记租约丢失，防止后续无锁认证。
+            lockLost = true;
+            stopHeartbeat();
+          }
         }, 10000);
 
         let p;

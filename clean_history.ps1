@@ -182,7 +182,7 @@ if (-not $filterRepoMode) {
 # 绝不能硬编码仓库地址 —— fork / 换源后强行指向原地址会把本地历史推到错误仓库。
 $originalOriginUrl = $null
 $originBefore = Invoke-Git @('remote', 'get-url', 'origin') -AllowFail
-if ($originBefore) { $originalOriginUrl = ($originBefore | Select-Object -First 1).Trim() }
+if ($LASTEXITCODE -eq 0 -and $originBefore) { $originalOriginUrl = ($originBefore | Select-Object -First 1).ToString().Trim() }
 
 # 4. 动态生成临时脱敏规则文件并执行重写
 Write-Host "  [2/5] 开始重写 Git 历史对象（脱敏账号密码并移除历史 config.json）..." -ForegroundColor Green
@@ -207,7 +207,7 @@ $rulesFile = Join-Path $env:TEMP ("campus_filter_rules_" + [System.Guid]::NewGui
 
 # 记录重写前的 HEAD，供事后验证「含凭据的旧对象」是否已被物理回收
 $preRewriteHead = (Invoke-Git @('rev-parse', 'HEAD') -AllowFail)
-if ($preRewriteHead) { $preRewriteHead = ($preRewriteHead | Select-Object -First 1).Trim() }
+if ($LASTEXITCODE -eq 0 -and $preRewriteHead) { $preRewriteHead = ($preRewriteHead | Select-Object -First 1).ToString().Trim() } else { $preRewriteHead = $null }
 
 try {
     Invoke-FilterRepo -Mode $filterRepoMode -RepoArgs @(
@@ -269,7 +269,7 @@ $credPat = "(?<![a-zA-Z0-9_])password[\x22']?[[:space:]]*[:=][[:space:]]*[\x22']
 $leak = @()
 foreach ($rev in (Invoke-Git @('rev-list', '--all'))) {
     $hit = Invoke-Git @('grep', '-i', '-l', '-P', $credPat, $rev) -AllowFail
-    if ($hit) { $leak += $hit }
+    if ($LASTEXITCODE -eq 0 -and $hit) { $leak += $hit }
 }
 $leak = $leak | Sort-Object -Unique
 if ($leak.Count -gt 0) {
@@ -287,7 +287,7 @@ if (-not $originalOriginUrl) {
     Write-Host "  [警告] 未检测到原始 origin，跳过远程绑定；请手动配置 origin 后再推送。" -ForegroundColor Yellow
 } else {
     $remotes = Invoke-Git @('remote') -AllowFail
-    if ($remotes -contains 'origin') {
+    if ($LASTEXITCODE -eq 0 -and ($remotes -contains 'origin')) {
         Invoke-Git @('remote', 'set-url', 'origin', $originalOriginUrl)
     } else {
         Invoke-Git @('remote', 'add', 'origin', $originalOriginUrl)
@@ -320,7 +320,7 @@ if ($ForcePush) {
 Write-Host "  [5/5] 清理本地备份与缓存残留（reflog / ORIG_HEAD / 悬空对象 / filter-repo 元数据）..." -ForegroundColor Green
 try {
     $gitDirOut = Invoke-Git @('rev-parse', '--absolute-git-dir') -AllowFail
-    $gitDir = if ($gitDirOut) { ($gitDirOut | Select-Object -First 1).Trim() } else { '' }
+    $gitDir = if ($LASTEXITCODE -eq 0 -and $gitDirOut) { ($gitDirOut | Select-Object -First 1).ToString().Trim() } else { '' }
     if ($gitDir -and (Test-Path $gitDir)) {
         # reflog 会引用重写前的旧提交，过期后旧对象才可能被真正回收
         Invoke-Git @('reflog', 'expire', '--expire=now', '--all') -AllowFail | Out-Null

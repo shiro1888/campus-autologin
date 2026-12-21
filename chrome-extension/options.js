@@ -218,6 +218,41 @@ const themeManager = createThemeManager({
 
 let savedCredentials = { account: '', password: '' };
 const partialSaveSeq = {};
+const pendingIspSelfWrites = [];
+
+/** 记录本页发起的运营商写入，避免 Chromium 自写 storage.onChanged 误递增序号并吞掉提示 */
+function trackIspSelfWrite(value) {
+  const normalized = ['1', '2', '3', '4'].indexOf(String(value)) !== -1 ? String(value) : '1';
+  const entry = { value: normalized, timer: null };
+  if (typeof setTimeout === 'function') {
+    entry.timer = setTimeout(() => {
+      const idx = pendingIspSelfWrites.indexOf(entry);
+      if (idx !== -1) pendingIspSelfWrites.splice(idx, 1);
+    }, 1000);
+  }
+  pendingIspSelfWrites.push(entry);
+  return entry;
+}
+
+function unmarkIspSelfWrite(entry) {
+  if (!entry) return;
+  if (entry.timer && typeof clearTimeout === 'function') {
+    clearTimeout(entry.timer);
+    entry.timer = null;
+  }
+  const idx = pendingIspSelfWrites.indexOf(entry);
+  if (idx !== -1) pendingIspSelfWrites.splice(idx, 1);
+}
+
+function consumeIspSelfWrite(value) {
+  const idx = pendingIspSelfWrites.findIndex((e) => e.value === value);
+  if (idx === -1) return false;
+  const entry = pendingIspSelfWrites.splice(idx, 1)[0];
+  if (entry && entry.timer && typeof clearTimeout === 'function') {
+    clearTimeout(entry.timer);
+  }
+  return true;
+}
 
 /** 清除单个表单字段的校验失败高亮与错误提示 */
 function clearFieldError(id) {
@@ -735,8 +770,10 @@ function save(cb) {
   // 显式保存表单（如输入框回车 / 保存并连接）时清除凭据错误降频标记，
   // 使新凭据或运算符配置立即恢复正常重试节奏。
   const payload = Object.assign({}, data, { authError: false });
+  const ispSelfWrite = trackIspSelfWrite(data.isp);
   chrome.storage.local.set(payload, () => {
     if (chrome.runtime && chrome.runtime.lastError) {
+      unmarkIspSelfWrite(ispSelfWrite);
       markSyncFailed();
       showToast('保存配置失败，请重试', 'err');
       if (cb) cb(false);
@@ -1483,6 +1520,7 @@ chrome.storage.onChanged.addListener((onOptionsStorageChanged = (changes, area) 
     const sel = $('isp');
     const raw = String(changes.isp.newValue);
     const next = ['1', '2', '3', '4'].indexOf(raw) !== -1 ? raw : '1';
+    if (consumeIspSelfWrite(next)) return;
     partialSaveSeq.isp = (partialSaveSeq.isp || 0) + 1;
     if (sel && sel.dataset) sel.dataset.savedValue = next;
     if (sel && sel.value !== next) {
@@ -1579,6 +1617,7 @@ $('isp')?.addEventListener('change', () => {
   const sel = $('isp');
   const nextValue = sel.value;
   const seq = (partialSaveSeq.isp = (partialSaveSeq.isp || 0) + 1);
+  const ispSelfWrite = trackIspSelfWrite(nextValue);
   syncIspQuickPills();
   // 切换运营商后与弹窗保持一致，清除凭据降频标记以恢复正常重试节奏
   savePartialSetting({ isp: nextValue, authError: false }, (ok) => {
@@ -1587,10 +1626,13 @@ $('isp')?.addEventListener('change', () => {
         if (sel.dataset) sel.dataset.savedValue = nextValue;
         showToast('运营商已保存并生效。', 'ok');
       }
-    } else if (seq === partialSaveSeq.isp && sel.dataset && sel.dataset.savedValue !== undefined) {
-      sel.value = sel.dataset.savedValue;
-      syncCustomSelect('isp');
-      syncIspQuickPills();
+    } else {
+      unmarkIspSelfWrite(ispSelfWrite);
+      if (seq === partialSaveSeq.isp && sel.dataset && sel.dataset.savedValue !== undefined) {
+        sel.value = sel.dataset.savedValue;
+        syncCustomSelect('isp');
+        syncIspQuickPills();
+      }
     }
   });
 });
@@ -1626,6 +1668,9 @@ window.addEventListener('pagehide', () => {
     statusSpinTimer = null;
   }
   statusRefreshCompleters = [];
+  while (pendingIspSelfWrites.length) {
+    unmarkIspSelfWrite(pendingIspSelfWrites[0]);
+  }
   if (heroRippleRaf && typeof cancelAnimationFrame === 'function') {
     cancelAnimationFrame(heroRippleRaf);
     heroRippleRaf = 0;

@@ -6234,6 +6234,214 @@ const extDir = process.argv[1];
         self.assertEqual(res.returncode, 0, f"深度审计运行时回归失败:\n{res.stderr}\n{res.stdout}")
         self.assertIn("DEEP_AUDIT_RUNTIME_OK", res.stdout)
 
+    def test_isp_self_write_clean_history_exitcode_and_heartbeat_invalidation(self):
+        """回归守卫：
+        1. options.js：自写 storage.onChanged 不得递增 partialSaveSeq.isp（吞掉提示 / 连切回闪），
+           外部变更仍正常同步并刷新 savedValue；
+        2. clean_history.ps1：-AllowFail 调用必须在检查 $LASTEXITCODE -eq 0 后才调用 .Trim() 或记为命中；
+        3. content.js：renewAuthLock 心跳同步抛错时停止心跳并标记 lockLost。
+        """
+        import subprocess
+
+        def read_rel(*parts):
+            with open(os.path.join(PROJECT_DIR, *parts), encoding="utf-8-sig") as f:
+                return f.read()
+
+        options_js = read_rel("chrome-extension", "options.js")
+        content_js = read_rel("chrome-extension", "content.js")
+        clean_ps1 = read_rel("clean_history.ps1")
+
+        # 1) 结构守卫：clean_history.ps1 -AllowFail 返回值必须校验 $LASTEXITCODE -eq 0
+        self.assertIn(
+            "if ($LASTEXITCODE -eq 0 -and $originBefore) { $originalOriginUrl = ($originBefore | Select-Object -First 1).ToString().Trim() }",
+            clean_ps1,
+            "无 origin 远端时不得对 ErrorRecord 调用 .Trim()"
+        )
+        self.assertIn(
+            "if ($LASTEXITCODE -eq 0 -and $preRewriteHead) { $preRewriteHead = ($preRewriteHead | Select-Object -First 1).ToString().Trim() } else { $preRewriteHead = $null }",
+            clean_ps1
+        )
+        self.assertIn(
+            "if ($LASTEXITCODE -eq 0 -and $hit) { $leak += $hit }",
+            clean_ps1,
+            "git grep 返回非 0 错误时不得把 ErrorRecord 当作凭据命中"
+        )
+        self.assertIn(
+            "if ($LASTEXITCODE -eq 0 -and $gitDirOut) { ($gitDirOut | Select-Object -First 1).ToString().Trim() }",
+            clean_ps1
+        )
+
+        # 2) 结构守卫：content.js renewAuthLock 心跳 catch 分支标记 lockLost 并 stopHeartbeat
+        hb_idx = content_js.index("type: 'renewAuthLock'")
+        hb_chunk = content_js[hb_idx:hb_idx + 460]
+        self.assertIn("} catch (e) {", hb_chunk)
+        catch_chunk = hb_chunk[hb_chunk.index("} catch (e) {"):]
+        self.assertIn("lockLost = true;", catch_chunk)
+        self.assertIn("stopHeartbeat();", catch_chunk)
+
+        # 3) 运行时守卫：options.js ISP 自写 onChanged 不吞 toast、连切不回闪、外部变更正常同步
+        node_script = r"""
+const fs = require('fs');
+const vm = require('vm');
+const path = require('path');
+const assert = require('assert');
+const extDir = process.argv[1];
+
+function mkEl(id = '', tag = 'div') {
+  const listeners = {};
+  const attrs = {};
+  const classes = new Set();
+  const el = {
+    id, tagName: tag.toUpperCase(), value: '1', checked: true, disabled: false, hidden: false,
+    textContent: '', innerHTML: '', dataset: {}, options: [{ value: '1', textContent: '校园' }, { value: '2', textContent: '电信' }, { value: '3', textContent: '联通' }, { value: '4', textContent: '其他' }],
+    selectedIndex: 0, style: { setProperty() {}, removeProperty() {} }, tabIndex: 0,
+    classList: {
+      add: (...cs) => cs.forEach((c) => classes.add(c)),
+      remove: (...cs) => cs.forEach((c) => classes.delete(c)),
+      toggle: (c, f) => { const on = f === undefined ? !classes.has(c) : !!f; on ? classes.add(c) : classes.delete(c); return on; },
+      contains: (c) => classes.has(c)
+    },
+    addEventListener: (t, fn) => { (listeners[t] = listeners[t] || []).push(fn); },
+    removeEventListener: (t, fn) => { if (listeners[t]) listeners[t] = listeners[t].filter((f) => f !== fn); },
+    _fire: (t, ev) => { (listeners[t] || []).forEach((fn) => fn(ev || { target: el, preventDefault() {}, stopPropagation() {} })); },
+    setAttribute: (k, v) => { attrs[k] = String(v); },
+    getAttribute: (k) => (k in attrs ? attrs[k] : null),
+    hasAttribute: (k) => (k in attrs),
+    removeAttribute: (k) => { delete attrs[k]; },
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    appendChild() {},
+    remove() {},
+    focus() {},
+    closest: () => null,
+    contains: () => false,
+    getBoundingClientRect: () => ({ top: 0, left: 0, bottom: 20, right: 20, width: 20, height: 20 })
+  };
+  return el;
+}
+
+const elements = {};
+['isp', 'intervalMin', 'offlineIntervalMin', 'adaptive', 'autoOnStartup', 'contentAutoFill',
+ 'instantTrigger', 'account', 'password', 'form', 'btnSave', 'btnSaveText', 'btnCheckStatus',
+ 'btnLoginNow', 'btnLogoutNow', 'btnResetDefaults', 'btnExportConfig', 'btnImportConfig',
+ 'importFileInput', 'toastContainer', 'dockSyncStatus', 'stPolicyPill', 'ispQuickPills',
+ 'ver', 'stPill', 'stOnline', 'stIp', 'stMac', 'stTime', 'stStime', 'stPing', 'stFlow',
+ 'stFlowDetail', 'stLast'].forEach((id) => { elements[id] = mkEl(id); });
+elements.isp.value = '1';
+elements.isp.dataset.savedValue = '1';
+
+const storageChangedListeners = [];
+const pendingMsgCbs = [];
+const pendingSetCbs = [];
+const toasts = [];
+
+const sandbox = {
+  console, setTimeout, clearTimeout, setInterval, clearInterval,
+  requestAnimationFrame: (fn) => { fn(); return 1; },
+  cancelAnimationFrame() {},
+  Date, Math, Object, String, Number, Array, RegExp, Error, Promise, Set, Map, JSON, parseFloat, parseInt, isNaN,
+  Event: function (t) { this.type = t; },
+  document: {
+    documentElement: mkEl('html', 'html'),
+    body: mkEl('body', 'body'),
+    visibilityState: 'visible',
+    activeElement: null,
+    getElementById: (id) => elements[id] || null,
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    createElement: (tag) => {
+      const node = mkEl('', tag);
+      if (tag === 'div') {
+        const origAppend = node.appendChild;
+        node.appendChild = (child) => {
+          if (child && child.className === 'toast-msg') toasts.push(child.textContent);
+          return origAppend.call(node, child);
+        };
+      }
+      return node;
+    },
+    createElementNS: () => mkEl('', 'svg'),
+    addEventListener() {},
+    removeEventListener() {},
+    contains: () => true
+  },
+  window: {
+    innerWidth: 1280, innerHeight: 800,
+    matchMedia: () => ({ matches: false, addEventListener() {} }),
+    addEventListener() {}, removeEventListener() {}, open() {}, close() {}, confirm: () => false,
+    location: { hash: '' }, history: { replaceState() {} }
+  },
+  navigator: { platform: 'Win32', userAgent: 'Chrome' },
+  Element: function () {},
+  chrome: {
+    storage: {
+      local: {
+        get: (arg, cb) => cb && cb(arg && typeof arg === 'object' ? { ...arg } : {}),
+        set: (patch, cb) => {
+          // 模拟 Chromium：onChanged 在 set 完成与 settingsChanged 回调之前先派发
+          if (patch && 'isp' in patch) {
+            storageChangedListeners.forEach((fn) => fn({ isp: { newValue: patch.isp } }, 'local'));
+          }
+          pendingSetCbs.push(() => cb && cb());
+        }
+      },
+      onChanged: { addListener: (fn) => { storageChangedListeners.push(fn); } }
+    },
+    runtime: {
+      getManifest: () => ({ version: '1.0.0' }), getURL: () => '', lastError: null,
+      sendMessage: (m, cb) => {
+        if (m && m.type === 'settingsChanged') pendingMsgCbs.push(() => cb && cb({ ok: true }));
+        else if (cb) cb({ reachable: false, online: false });
+      }
+    }
+  }
+};
+sandbox.window.document = sandbox.document;
+// 捕获 toastManager.show 传入的文案，验证提示未丢失
+vm.createContext(sandbox);
+vm.runInContext(fs.readFileSync(path.join(extDir, 'common.js'), 'utf8'), sandbox);
+vm.runInContext(fs.readFileSync(path.join(extDir, 'options.js'), 'utf8'), sandbox);
+const capturedToasts = [];
+vm.runInContext('toastManager.show = (t, k) => { __cap.push([t, k]); };', Object.assign(sandbox, { __cap: capturedToasts }));
+
+// 1) 单次切换 1 -> 2：自写 onChanged 在 settingsChanged 回包前到达，Toast 必须照常弹出
+elements.isp.value = '2';
+elements.isp._fire('change');
+pendingSetCbs.shift()();
+pendingMsgCbs.shift()();
+assert.strictEqual(elements.isp.dataset.savedValue, '2', 'savedValue 应更新为 2');
+assert.ok(capturedToasts.some(([t, k]) => t.includes('运营商已保存') && k === 'ok'),
+  '自写 onChanged 不得吞掉运营商保存成功提示，实际: ' + JSON.stringify(capturedToasts));
+
+// 2) 快速连切 2 -> 3 -> 4：2/3 的自写 onChanged 到来时不得把 UI 从 4 回闪成 3
+capturedToasts.length = 0;
+elements.isp.value = '3';
+elements.isp._fire('change');
+elements.isp.value = '4';
+elements.isp._fire('change');
+assert.strictEqual(elements.isp.value, '4', '连切时自写 onChanged 不得把 select 回闪为旧值 3');
+pendingSetCbs.shift()();
+pendingMsgCbs.shift()();
+pendingSetCbs.shift()();
+pendingMsgCbs.shift()();
+assert.strictEqual(elements.isp.dataset.savedValue, '4');
+assert.strictEqual(capturedToasts.length, 1, '连切两次只应弹最新一次成功提示');
+
+// 3) 外部变更（来自 popup）应正常同步 UI 与 savedValue
+storageChangedListeners.forEach((fn) => fn({ isp: { newValue: '1' } }, 'local'));
+assert.strictEqual(elements.isp.value, '1', '外部变更应同步 select');
+assert.strictEqual(elements.isp.dataset.savedValue, '1', '外部变更应同步 savedValue');
+
+console.log('ISP_SELF_WRITE_OK');
+process.exit(0);
+"""
+        res = subprocess.run(
+            ["node", "-e", node_script, EXT_DIR],
+            capture_output=True, text=True, encoding="utf-8", timeout=20
+        )
+        self.assertEqual(res.returncode, 0, f"ISP 自写回归测试失败:\n{res.stderr}\n{res.stdout}")
+        self.assertIn("ISP_SELF_WRITE_OK", res.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()
