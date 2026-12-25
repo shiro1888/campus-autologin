@@ -901,7 +901,7 @@ function createActivityTimeline(cfg = {}) {
               `<span class="timeline-dot"></span>` +
               `<span class="timeline-time mono">${escapeHtml(timeShort)}</span>` +
               `<span class="timeline-from">${fromText}</span>` +
-              `<span class="timeline-msg">${msgText}</span>` +
+              `<span class="timeline-msg" data-tip="${msgText}">${msgText}</span>` +
               countHtml +
             `</div>`
           );
@@ -1291,6 +1291,11 @@ function createToastManager(options = {}) {
       if (singleIconEl) {
         singleIconEl.innerHTML = getStatusIconSvg(safeKind, 13);
       }
+      const isTruncated = typeof singleTextEl.scrollWidth === 'number' &&
+        typeof singleTextEl.clientWidth === 'number' &&
+        singleTextEl.clientWidth > 0 &&
+        singleTextEl.scrollWidth > singleTextEl.clientWidth;
+      setTooltip(singleMsgBox, isTruncated ? `${norm}（点击关闭）` : '点击关闭提示');
       // 错误提示也必须有自动消失时间：Popup 的 msg-box 是绝对定位在底部的浮层，
       // 曾经 err 永不自动关闭，会永久遮挡页脚链接与操作区；用户只能手动点击关闭。
       // 错误保留更久（至少 8 秒）给用户阅读，但不允许永久占据 UI。

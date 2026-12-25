@@ -82,7 +82,12 @@ function setStatus(title, desc, cls, pillText) {
     const cleanDesc = desc || '';
     if (descEl.textContent !== cleanDesc) descEl.textContent = cleanDesc;
     descEl.style.display = cleanDesc ? 'block' : 'none';
-    setTooltip(descEl, cleanDesc.length > 24 ? cleanDesc : '');
+    const isTruncated = !!cleanDesc &&
+      typeof descEl.scrollWidth === 'number' &&
+      typeof descEl.clientWidth === 'number' &&
+      descEl.clientWidth > 0 &&
+      descEl.scrollWidth > descEl.clientWidth;
+    setTooltip(descEl, (isTruncated || cleanDesc.length > 20) ? cleanDesc : '');
   }
 }
 

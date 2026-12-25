@@ -788,7 +788,7 @@ function save(cb) {
       partialSaveSeq[k] = (partialSaveSeq[k] || 0) + 1;
       if ($(k) && $(k).dataset) $(k).dataset.savedChecked = $(k).checked ? '1' : '0';
     });
-    setDirtyState(false);
+    syncDirtyState();
     updatePolicySummaryPill();
     syncIspQuickPills();
     chrome.runtime.sendMessage({ type: 'settingsChanged' }, () => {
@@ -1096,7 +1096,7 @@ $('form').addEventListener('submit', (e) => {
 
 // 全局快捷键 Ctrl+S / Cmd+S 快速保存（确认框打开时忽略，避免穿透误提交）
 document.addEventListener('keydown', (e) => {
-  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+  if ((e.ctrlKey || e.metaKey) && typeof e.key === 'string' && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 's') {
     if (confirmModal.isOpen && confirmModal.isOpen()) return;
     e.preventDefault();
     const btn = $('btnSave');
