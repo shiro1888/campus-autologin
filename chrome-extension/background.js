@@ -367,10 +367,11 @@ function normalizeEnc(enc) {
  *
  * 判定依据（结构化，不依赖乱码启发式）：GBK 双字节区（首字节 0x81-0xFE、
  * 次字节 0x40-0xFE）与 UTF-8 双字节区（首字节 0xC2-0xDF、次字节 0x80-0xBF）
- * 交集很小，因此**真实 GBK 中文文本几乎不可能是合法 UTF-8**（如「密码错误」
- * 的 GBK 字节 c3dc… 中 0xDC 不是 UTF-8 后续字节，fatal 直接抛错）；反之
- * UTF-8 文本被当作 GBK 却总能解出乱码。故：字节若为合法 UTF-8 且含非 ASCII，
- * 优先按 UTF-8；否则走「声明优先」的回退链。
+ * 存在一定交集（约 18% 常用字如「系统忙」「郑伟」会碰撞到 U+0080..U+07FF），
+ * 但真实 GBK 中文很难碰撞到 UTF-8 的 3 字节中日韩/全角区；反之 UTF-8 中文
+ * 被当作 GBK 总能解出乱码。故：字节为合法 UTF-8 且含非 ASCII 时，若声明并非
+ * GBK 系（gbk/gb2312/gb18030），或解出文本含中日韩/全角字符，则优先按 UTF-8；
+ * 否则走「声明优先」的回退链。
  *
  * @param {Uint8Array} bytes 原始字节
  * @param {string} declaredCharset 响应头声明的 charset（可为空）
@@ -392,10 +393,13 @@ function decodePortalBytes(bytes, declaredCharset) {
     }
   }
 
-  // 2) 合法 UTF-8 + 含非 ASCII：优先按 UTF-8 解。
-  //    覆盖「声明缺失」「声明为 gbk 等传统中文编码」两种错标场景；
-  //    真实 GBK 中文文本落在合法 UTF-8 上的概率极低（见函数文档）。
-  if (utf8Text !== null) return utf8Text;
+  // 2) 合法 UTF-8 + 含非 ASCII：仅在非 GBK 系声明，或解出结果含中日韩/全角字符时
+  //    优先按 UTF-8 解，覆盖「声明缺失」与「中文错标 gbk」场景，同时避免把
+  //    「系统忙」「郑伟」等恰好合法的 2 字节 GBK 误判成 UTF-8 拉丁/希腊字符。
+  const isGbkDeclared = declared === 'gbk' || declared === 'gb2312' || declared === 'gb18030';
+  if (utf8Text !== null && (!isGbkDeclared || /[\u3000-\u303f\u3400-\u9fff\uff00-\uffef]/.test(utf8Text))) {
+    return utf8Text;
+  }
 
   // 3) 其余情况遵循声明，再按 gbk -> gb18030 -> utf-8 回退
   const candidates = [];

@@ -124,8 +124,9 @@
    * 不能只信响应头声明的 charset：GBK 几乎不会解码失败，一旦 UTF-8 内容被
    * 错标成 charset=gbk（网关/代理改写头部），会静默产出「鐧诲綍鎴愬姛」这类
    * 乱码，导致门户中文错误提示与按中文关键字匹配的判定一起失效。
-   * 故先用「是否为合法 UTF-8」做结构化判定（真实 GBK 中文几乎不可能是合法
-   * UTF-8：其双字节序列的次字节常落在 0x40-0x7E 区，fatal 会直接抛错）。
+   * 故先用「是否为合法 UTF-8」做结构化判定：声明非 GBK 系，或解出文本含
+   * 中日韩/全角字符时才优先采用 UTF-8（避免「系统忙」「郑伟」等恰好落在
+   * U+0080..U+07FF 的双字节 GBK 文本被误解成拉丁/希腊字符）。
    */
   function decodePortalBytes(bytes, declaredCharset) {
     const declared = normalizeEnc(declaredCharset);
@@ -134,19 +135,26 @@
       if (bytes[i] > 0x7f) { hasNonAscii = true; break; }
     }
 
-    // 1) 结构校验 + 优先按 UTF-8 解（覆盖「声明缺失」与「错标 gbk」两种场景）
+    // 1) 结构校验：是否为合法 UTF-8（fatal 遇到非法序列立即抛错）
+    let utf8Text = null;
     if (hasNonAscii) {
       const utf8Dec = getDecoder('utf-8', true);
       if (utf8Dec) {
         try {
-          return utf8Dec.decode(bytes);
+          utf8Text = utf8Dec.decode(bytes);
         } catch (e) {
-          /* 不是合法 UTF-8 -> 走下面的声明优先回退链 */
+          utf8Text = null; /* 不是合法 UTF-8 -> 走下面的声明优先回退链 */
         }
       }
     }
 
-    // 2) 遵循声明，再按 gbk -> gb18030 -> utf-8 回退
+    // 2) 合法 UTF-8 + 含非 ASCII：仅在非 GBK 系声明，或解出结果含中日韩/全角字符时覆盖声明
+    const isGbkDeclared = declared === 'gbk' || declared === 'gb2312' || declared === 'gb18030';
+    if (utf8Text !== null && (!isGbkDeclared || /[\u3000-\u303f\u3400-\u9fff\uff00-\uffef]/.test(utf8Text))) {
+      return utf8Text;
+    }
+
+    // 3) 遵循声明，再按 gbk -> gb18030 -> utf-8 回退
     const candidates = [];
     const pushEnc = function (enc) {
       const k = normalizeEnc(enc);
@@ -733,7 +741,7 @@
             return;
           }
           if (res.online || res.running || res.manualLogout) {
-            if (res.online) {
+            if (res.online && !res.manualLogout) {
               report({ ok: true, online: true, message: '页面加载时已在线，无需登录' });
             }
             return;
@@ -834,6 +842,13 @@
                   const ok = await checkStatus();
                   if (settled) return;
                   if (ok) {
+                    const cur = await getSettings();
+                    if (settled) return;
+                    if (cur.paused) {
+                      hideHud();
+                      report({ ok: true, online: true, message: '登录成功，但自动登录已暂停' });
+                      return;
+                    }
                     showHud('校园网认证成功！已在线', 'success');
                     report({ ok: true, online: true, message: '登录成功，已确认在线' });
                     return;
