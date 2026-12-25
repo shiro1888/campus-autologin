@@ -2287,6 +2287,39 @@ for (const [label, decode] of [['background.js', loadBackground()], ['content.js
       }
     }
   }
+  // 2b) GBK 双字节碰撞 UTF-8 合法区（U+0080..U+07FF）：原始字节与 JSONP 包装均须还原为中文
+  const gbkCollisionCases = {
+    '系统忙': [0xcf, 0xb5, 0xcd, 0xb3, 0xc3, 0xa6],
+    '郑伟':   [0xd6, 0xa3, 0xce, 0xb0]
+  };
+  const prefix = Array.from(Buffer.from('dr1001({"result":0,"msga":"', 'ascii'));
+  const suffix = Array.from(Buffer.from('"})', 'ascii'));
+  for (const [text, raw] of Object.entries(gbkCollisionCases)) {
+    const jsonpBytes = new Uint8Array(prefix.concat(raw, suffix));
+    const expectedJsonp = 'dr1001({"result":0,"msga":"' + text + '"})';
+    for (const decl of ['gbk', 'gb2312', 'gb18030']) {
+      const outRaw = decode(new Uint8Array(raw), decl);
+      if (outRaw !== text) {
+        problems.push(label + ' GBK collision "' + text + '" declared=' + decl +
+                      ' -> ' + JSON.stringify(outRaw));
+      }
+      const outJsonp = decode(jsonpBytes, decl);
+      if (outJsonp !== expectedJsonp) {
+        problems.push(label + ' GBK collision JSONP "' + text + '" declared=' + decl +
+                      ' -> ' + JSON.stringify(outJsonp));
+      }
+    }
+  }
+  // 2c) 错标 UTF-8 中文 + 全角标点仍须按 UTF-8 还原
+  const mislabeledPunct = '错误，请重试。';
+  const mislabeledPunctBytes = new Uint8Array(Buffer.from(mislabeledPunct, 'utf8'));
+  for (const decl of ['gbk', 'gb2312', 'gb18030', '']) {
+    const out = decode(mislabeledPunctBytes, decl);
+    if (out !== mislabeledPunct) {
+      problems.push(label + ' UTF8 punct declared=' + JSON.stringify(decl) +
+                    ' -> ' + JSON.stringify(out));
+    }
+  }
   // 3) 纯 ASCII（典型 JSONP 响应）必须原样返回
   const ascii = 'dr1001({"result":1,"uid":"1"})';
   const outAscii = decode(new Uint8Array(Buffer.from(ascii, 'ascii')), 'gbk');
@@ -6589,6 +6622,294 @@ console.log('IMPORT_STRICT_OK');
         )
         self.assertEqual(res.returncode, 0, f"配置导入严格校验测试失败:\n{res.stderr}\n{res.stdout}")
         self.assertIn("IMPORT_STRICT_OK", res.stdout)
+
+
+    def test_content_manual_logout_online_short_circuits(self):
+        """回归守卫：content.js 在线短路分支必须尊重 manualLogout，避免覆盖暂停态或弹出成功提示。"""
+        import subprocess
+        node_script = r"""
+const fs = require('fs');
+const vm = require('vm');
+const path = require('path');
+const assert = require('assert');
+const cSrc = fs.readFileSync(path.join(process.argv[1], 'content.js'), 'utf8');
+
+(async () => {
+  // (a) 初始 status 返回 { online: true, running: false, manualLogout: true }：
+  //     不发送 contentResult，也不执行表单查询
+  {
+    const reports = [];
+    let formLookups = 0;
+    const cCtx = {
+      console: { log() {}, warn() {}, error() {} },
+      setTimeout, clearTimeout,
+      setInterval: () => 1, clearInterval() {},
+      URLSearchParams, TextDecoder, TextEncoder, Uint8Array, Promise, Date, Math, Object, String, Number, Array, RegExp, Error,
+      Event: function () {},
+      AbortController: class { constructor() { this.signal = {}; } abort() {} },
+      fetch: () => Promise.reject(new Error('unexpected fetch')),
+      document: {
+        readyState: 'complete',
+        body: { innerText: '', appendChild() {} },
+        head: { appendChild() {} },
+        documentElement: { appendChild() {} },
+        addEventListener() {},
+        createElement: () => ({ id: '', style: {}, setAttribute() {}, lastElementChild: {} }),
+        getElementById: () => null,
+        querySelector: () => { formLookups += 1; return null; },
+        querySelectorAll: () => { formLookups += 1; return []; }
+      },
+      window: null,
+      addEventListener() {},
+      removeEventListener() {},
+      getComputedStyle: () => ({ visibility: 'visible' }),
+      chrome: {
+        runtime: {
+          lastError: null,
+          sendMessage: (msg, cb) => {
+            if (msg.type === 'status') cb({ online: true, running: false, manualLogout: true });
+            else if (msg.type === 'contentResult') { reports.push(msg.result); cb && cb({ ok: true }); }
+            else cb && cb({ ok: true });
+          }
+        },
+        storage: {
+          local: { get: (_d, cb) => cb({ account: 'u1', password: 'p1', isp: '1', contentAutoFill: true, manualLogout: false }) }
+        }
+      }
+    };
+    cCtx.window = cCtx;
+    vm.runInNewContext(cSrc, cCtx);
+    await new Promise((r) => setTimeout(r, 20));
+    assert.strictEqual(reports.length, 0, 'manualLogout=true 时初始 online 短路不得上报 contentResult');
+    assert.strictEqual(formLookups, 0, 'manualLogout=true 时初始 online 短路不得查询表单');
+  }
+
+  // (b) 5s 兜底定时器内 checkStatus() 返回 true 且此时 manualLogout 已翻为 true：
+  //     必须隐藏 HUD 并上报 paused 提示文案，不得显示成功 HUD
+  {
+    const reports = [];
+    let hudRemoved = false;
+    let manualLogout = false;
+    let chkCalls = 0;
+    const fakeBtn = { type: 'button', name: '0MKKey', offsetWidth: 80, offsetHeight: 30, form: null, click() {} };
+    const fakeInput = { type: 'text', value: '', offsetWidth: 120, offsetHeight: 24, form: null, dispatchEvent() {} };
+    const hudNode = {
+      id: 'campus-login-hud',
+      style: {},
+      setAttribute() {},
+      parentNode: { removeChild() { hudRemoved = true; } },
+      lastElementChild: {}
+    };
+    const hudTexts = [];
+    const cCtx = {
+      console: { log() {}, warn() {}, error() {} },
+      setTimeout: (fn, ms) => setTimeout(fn, ms === 5000 ? 15 : ms),
+      clearTimeout,
+      setInterval: () => 1, clearInterval() {},
+      URLSearchParams, TextDecoder, TextEncoder, Uint8Array, Promise, Date, Math, Object, String, Number, Array, RegExp, Error,
+      Event: function () {},
+      AbortController: class { constructor() { this.signal = {}; } abort() {} },
+      fetch: (url) => {
+        if (url.includes('/drcom/chkstatus')) {
+          chkCalls += 1;
+          if (chkCalls === 1) {
+            return Promise.resolve({
+              headers: { get: () => 'application/javascript; charset=utf-8' },
+              arrayBuffer: async () => new TextEncoder().encode('dr1001({"result":0});').buffer
+            });
+          }
+          // 兜底探测返回在线的同时，用户已点击手动注销
+          manualLogout = true;
+          return Promise.resolve({
+            headers: { get: () => 'application/javascript; charset=utf-8' },
+            arrayBuffer: async () => new TextEncoder().encode('dr1001({"result":1});').buffer
+          });
+        }
+        return Promise.reject(new Error('unexpected fetch'));
+      },
+      document: {
+        readyState: 'complete',
+        body: { innerText: '', appendChild() {} },
+        head: { appendChild() {} },
+        documentElement: { appendChild() {} },
+        addEventListener() {},
+        createElement: () => {
+          const span = {
+            _t: '',
+            set textContent(v) { this._t = String(v); hudTexts.push(this._t); },
+            get textContent() { return this._t; }
+          };
+          return { id: '', style: {}, setAttribute() {}, lastElementChild: span };
+        },
+        getElementById: (id) => (id === 'campus-login-hud' ? hudNode : null),
+        querySelector: () => null,
+        querySelectorAll: (sel) => {
+          if (sel.includes('DDDDD') || sel.includes('upass')) return [fakeInput];
+          if (sel.includes('0MKKey')) return [fakeBtn];
+          return [];
+        }
+      },
+      window: null,
+      addEventListener() {},
+      removeEventListener() {},
+      getComputedStyle: () => ({ visibility: 'visible' }),
+      chrome: {
+        runtime: {
+          lastError: null,
+          sendMessage: (msg, cb) => {
+            if (msg.type === 'status') cb({ online: false, running: false, manualLogout: false });
+            else if (msg.type === 'acquireAuthLock') cb({ ok: true, token: 't1' });
+            else if (msg.type === 'contentResult') { reports.push(msg.result); cb && cb({ ok: true }); }
+            else cb && cb({ ok: true });
+          }
+        },
+        storage: {
+          local: {
+            get: (_d, cb) => cb({
+              account: 'u1', password: 'p1', isp: '1', contentAutoFill: true, manualLogout
+            })
+          }
+        }
+      }
+    };
+    cCtx.window = cCtx;
+    vm.runInNewContext(cSrc, cCtx);
+    const deadline = Date.now() + 2000;
+    while (reports.length < 2 && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    assert.strictEqual(chkCalls, 2, '兜底定时器应执行第 2 次 checkStatus()');
+    assert.strictEqual(hudRemoved, true, 'manualLogout=true 时兜底上线必须隐藏 HUD');
+    assert.ok(!hudTexts.some((t) => t.includes('认证成功')), 'manualLogout=true 时不得显示认证成功 HUD');
+    const finalReport = reports[reports.length - 1];
+    assert.deepStrictEqual({ ...finalReport }, {
+      ok: true, online: true, message: '登录成功，但自动登录已暂停'
+    });
+  }
+
+  console.log('CONTENT_MANUAL_LOGOUT_OK');
+})().catch((e) => { console.error(e); process.exit(1); });
+"""
+        res = subprocess.run(
+            ["node", "-e", node_script, EXT_DIR],
+            capture_output=True, text=True, encoding="utf-8", timeout=20
+        )
+        self.assertEqual(res.returncode, 0, f"content.js manualLogout 短路回归失败:\n{res.stderr}\n{res.stdout}")
+        self.assertIn("CONTENT_MANUAL_LOGOUT_OK", res.stdout)
+
+    def test_ui_contrast_truncation_and_a11y_regressions(self):
+        """回归守卫：按钮渐变对比度、亮色强调字色、单行 Toast/截断提示、ARIA 语义与 Ctrl+S/脏状态保护。"""
+        def read_ext(name):
+            with open(os.path.join(EXT_DIR, name), encoding="utf-8") as f:
+                return f.read()
+
+        def rel_luminance(rgb):
+            def ch(v):
+                s = v / 255.0
+                return s / 12.92 if s <= 0.04045 else ((s + 0.055) / 1.055) ** 2.4
+            return 0.2126 * ch(rgb[0]) + 0.7152 * ch(rgb[1]) + 0.0722 * ch(rgb[2])
+
+        def contrast_white(hex_color, brightness=1.0):
+            rgb = tuple(min(255.0, int(hex_color[i:i + 2], 16) * brightness) for i in (1, 3, 5))
+            lum = rel_luminance(rgb)
+            return (1.0 + 0.05) / (lum + 0.05)
+
+        def block_body(src, selector):
+            m = re.search(rf"(?:^|\n)\s*{re.escape(selector)}\s*\{{([^}}]*)\}}", src)
+            self.assertIsNotNone(m, f"未找到 CSS 选择器块: {selector}")
+            return m.group(1)
+
+        options_css = read_ext("options.css")
+        popup_css = read_ext("popup.css")
+        options_html = read_ext("options.html")
+        options_js = read_ext("options.js")
+        popup_js = read_ext("popup.js")
+        common_js = read_ext("common.js")
+
+        # 1) 两端全部 5 套主题 --primary-gradient 色标对 #ffffff 对比度 >= 4.5（常态 + hover brightness）
+        accent_selectors = [
+            ":root",
+            '[data-accent="purple"]',
+            '[data-accent="emerald"]',
+            '[data-accent="amber"]',
+            '[data-accent="rose"]',
+        ]
+        for fname, css, hover_brightness in (
+            ("options.css", options_css, 1.08),
+            ("popup.css", popup_css, 1.06),
+        ):
+            for sel in accent_selectors:
+                body = block_body(css, sel)
+                grad = re.search(r"--primary-gradient\s*:\s*linear-gradient\([^;]+;", body)
+                self.assertIsNotNone(grad, f"{fname} {sel} 缺少 --primary-gradient")
+                stops = re.findall(r"#[0-9a-fA-F]{6}", grad.group(0))
+                self.assertEqual(len(stops), 3, f"{fname} {sel} 渐变色标数量异常: {stops}")
+                for stop in stops:
+                    idle_cr = contrast_white(stop, 1.0)
+                    hover_cr = contrast_white(stop, hover_brightness)
+                    self.assertGreaterEqual(
+                        idle_cr, 4.5, f"{fname} {sel} {stop} 常态对比度不足: {idle_cr:.2f}"
+                    )
+                    self.assertGreaterEqual(
+                        hover_cr, 4.5,
+                        f"{fname} {sel} {stop} hover({hover_brightness}) 对比度不足: {hover_cr:.2f}",
+                    )
+
+        # 2) options.css 亮色模式 --accent-fg 使用 var(--primary-hover)
+        self.assertRegex(
+            block_body(options_css, ":root"),
+            r"--accent-fg\s*:\s*var\(--primary-hover\)\s*;",
+            "options.css :root 亮色模式 --accent-fg 必须使用 var(--primary-hover)",
+        )
+
+        # 3) popup.css 单行胶囊 Toast + 省略号，common.js 截断时设置 tooltip
+        msg_box_body = block_body(popup_css, ".msg-box")
+        for decl in (r"white-space\s*:\s*nowrap", r"max-height\s*:\s*32px", r"overflow\s*:\s*hidden"):
+            self.assertRegex(msg_box_body, decl, f"popup.css .msg-box 缺少单行约束: {decl}")
+        msg_text_body = block_body(popup_css, ".msg-text")
+        for decl in (
+            r"white-space\s*:\s*nowrap",
+            r"overflow\s*:\s*hidden",
+            r"text-overflow\s*:\s*ellipsis",
+        ):
+            self.assertRegex(msg_text_body, decl, f"popup.css .msg-text 缺少省略号约束: {decl}")
+        self.assertIn("singleTextEl.scrollWidth > singleTextEl.clientWidth", common_js)
+        self.assertIn("setTooltip(singleMsgBox,", common_js)
+
+        # 4) popup.js #statusDesc 截断检测；common.js .timeline-msg 悬停提示
+        set_status_match = re.search(r"function setStatus\([^)]*\)\s*\{(.*?)\n\}", popup_js, re.S)
+        self.assertIsNotNone(set_status_match, "未找到 popup.js setStatus()")
+        self.assertIn("descEl.scrollWidth > descEl.clientWidth", set_status_match.group(1))
+        self.assertIn('<span class="timeline-msg" data-tip="${msgText}">${msgText}</span>', common_js)
+
+        # 5) options.html ARIA 结构：.sidebar-utilities role="group"，#toastContainer 不带 live-region 属性
+        sidebar_tag = re.search(r'<div[^>]*class="sidebar-utilities"[^>]*>', options_html)
+        self.assertIsNotNone(sidebar_tag, "未找到 .sidebar-utilities")
+        self.assertIn('role="group"', sidebar_tag.group(0))
+        toast_tag = re.search(r'<div[^>]*id="toastContainer"[^>]*>', options_html)
+        self.assertIsNotNone(toast_tag, "未找到 #toastContainer")
+        for forbidden_attr in ("role=", "aria-live=", "aria-atomic="):
+            self.assertNotIn(
+                forbidden_attr, toast_tag.group(0),
+                f"#toastContainer 不应携带 {forbidden_attr}（应由子 toast 节点声明）",
+            )
+
+        # 6) options.js save() 调用 syncDirtyState()（不得硬重置 setDirtyState(false)），
+        #    Ctrl+S 守卫 typeof e.key === 'string' && !e.shiftKey && !e.altKey
+        save_match = re.search(r"function save\(cb\)\s*\{(.*?)\n\}", options_js, re.S)
+        self.assertIsNotNone(save_match, "未找到 options.js save()")
+        self.assertIn("syncDirtyState();", save_match.group(1))
+        self.assertNotIn("setDirtyState(false)", save_match.group(1))
+        keydown_match = re.search(
+            r"document\.addEventListener\('keydown',\s*\(e\)\s*=>\s*\{(.*?)\n\}\);",
+            options_js,
+            re.S,
+        )
+        self.assertIsNotNone(keydown_match, "未找到 options.js keydown 监听")
+        self.assertIn(
+            "typeof e.key === 'string' && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 's'",
+            keydown_match.group(1),
+        )
 
 
 if __name__ == "__main__":
