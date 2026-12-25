@@ -77,6 +77,13 @@ function Invoke-FilterRepo {
     return $out
 }
 
+# Windows PowerShell 5.1 调用原生命令时不会转义参数内的双引号（会被 CommandLineToArgvW 剥离）。
+# 按 MSVC 规则将双引号前的反斜杠翻倍并转义双引号，确保 git log -S 精确匹配含引号的凭据。
+function ConvertTo-NativeArg {
+    param([string]$Value)
+    return ($Value -replace '(\\*)"', '$1$1\"')
+}
+
 Write-Host ""
 Write-Host "============================================================" -ForegroundColor Red
 Write-Host "  Campus AutoLogin - Git 历史敏感凭据清洗脚本" -ForegroundColor Yellow
@@ -88,7 +95,7 @@ Write-Host "  只有在网关端废弃旧密码，才能彻底消除泄露风险
 Write-Host ""
 
 # 0. 工作区干净性预检（放宽未跟踪文件，只检查已跟踪文件的修改/暂存）
-$dirty = Invoke-Git @('status', '--porcelain', '--untracked-files=no') -AllowFail
+$dirty = Invoke-Git @('status', '--porcelain', '--untracked-files=no')
 if ($dirty) {
     Write-Host "  [错误] 检测到已跟踪文件有未提交的修改，git filter-repo 要求干净工作区。" -ForegroundColor Red
     Write-Host "         请先提交、暂存或放弃工作区修改后再运行本脚本。" -ForegroundColor Yellow
@@ -121,7 +128,8 @@ if (-not $filterRepoMode -and (Get-Command "python" -ErrorAction SilentlyContinu
 # 2. 运行时获取需要脱敏的凭据（不将任何明文写入脚本自身）
 # 本仓库已精简为纯 Chrome 扩展，不再有 config.json；凭据一律由参数或交互输入。
 if (-not $Account) {
-    $Account = (Read-Host "请输入【历史中泄露的旧账号/手机号】（直接回车可跳过）").Trim()
+    $rawAccount = Read-Host "请输入【历史中泄露的旧账号/手机号】（直接回车可跳过）"
+    $Account = if ($null -ne $rawAccount) { $rawAccount.Trim() } else { '' }
 }
 
 if (-not $Password) {
@@ -145,7 +153,7 @@ if ([string]::IsNullOrWhiteSpace($Account) -and [string]::IsNullOrWhiteSpace($Pa
 # 3. 前置存在性检查：确保输入的凭据真实存在于 Git 历史中，杜绝空转与误报
 Write-Host "  [1/5] 执行前置定位检查（确认凭据真实存在于历史提交中）..." -ForegroundColor Green
 if (-not [string]::IsNullOrWhiteSpace($Password)) {
-    $prePass = Invoke-Git @('log', '--all', '--oneline', "-S$Password") -AllowFail
+    $prePass = Invoke-Git @('log', '--all', '--oneline', "-S$(ConvertTo-NativeArg $Password)") -AllowFail
     if (-not $prePass) {
         Write-Host "  [错误] 目标旧密码在 Git 全历史中未找到任何匹配记录！" -ForegroundColor Red
         Write-Host "         可能原因：您输入的是新密码，或密码拼写有误。" -ForegroundColor Yellow
@@ -157,7 +165,7 @@ if (-not [string]::IsNullOrWhiteSpace($Password)) {
     Write-Host "  [OK] 已在 Git 历史中精确定位到旧密码记录。" -ForegroundColor Green
 }
 if (-not [string]::IsNullOrWhiteSpace($Account)) {
-    $preAcc = Invoke-Git @('log', '--all', '--oneline', "-S$Account") -AllowFail
+    $preAcc = Invoke-Git @('log', '--all', '--oneline', "-S$(ConvertTo-NativeArg $Account)") -AllowFail
     if (-not $preAcc) {
         Write-Host "  [错误] 目标旧账号在 Git 全历史中未找到任何匹配记录！" -ForegroundColor Red
         Write-Host "         可能原因：账号拼写有误。尚未改动任何历史，已安全终止。" -ForegroundColor Yellow
@@ -227,7 +235,7 @@ Write-Host "  [3/5] 执行清洗后多维度自检..." -ForegroundColor Green
 # 5.1 目标凭据归零校验
 foreach ($secret in @($Password, $Account)) {
     if ([string]::IsNullOrWhiteSpace($secret)) { continue }
-    $hits = Invoke-Git @('log', '--all', '--oneline', "-S$secret") -AllowFail
+    $hits = Invoke-Git @('log', '--all', '--oneline', "-S$(ConvertTo-NativeArg $secret)") -AllowFail
     if ($hits) {
         $count = ($hits | Measure-Object).Count
         Write-Host ""

@@ -90,8 +90,7 @@ class TestExtensionStructure(unittest.TestCase):
             self.assertNotIn("chchkstatus", source, f"{name} has mistyped chkstatus endpoint")
         for readme in ("README.md", os.path.join("chrome-extension", "README.md")):
             path = os.path.join(PROJECT_DIR, readme)
-            if not os.path.exists(path):
-                continue
+            self.assertTrue(os.path.exists(path), f"{readme} missing")
             with open(path, "r", encoding="utf-8") as f:
                 text = f.read()
             self.assertNotIn("chchkstatus", text, f"{readme} has mistyped chkstatus endpoint")
