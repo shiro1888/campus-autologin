@@ -77,11 +77,22 @@ function Invoke-FilterRepo {
     return $out
 }
 
-# Windows PowerShell 5.1 调用原生命令时不会转义参数内的双引号（会被 CommandLineToArgvW 剥离）。
-# 按 MSVC 规则将双引号前的反斜杠翻倍并转义双引号，确保 git log -S 精确匹配含引号的凭据。
+# Windows PowerShell 5.1 调用原生命令时不会转义参数内的双引号（会被 CommandLineToArgvW 剥离），
+# 并在参数含未引号空白时自动外包 "..."（但不翻倍末尾反斜杠，导致尾部 \ 转义闭合引号）；
+# 若所有空白均位于奇数个双引号之后，PS 5.1 会误判为「已在引号内」而不加外层引号。
+# 常规场景按 MSVC 规则转义双引号，在会被外包引号时翻倍末尾反斜杠；仅当所有空白均被
+# 奇数个双引号前置时改用 MSVC/UCRT/MinGW 的双写引号（""），保证空白前引号数为偶数。
 function ConvertTo-NativeArg {
     param([string]$Value)
-    return ($Value -replace '(\\*)"', '$1$1\"')
+    $escaped = $Value -replace '(\\*)"', '$1$1\"'
+    if ($escaped -match '\s') {
+        if ($escaped -match '^([^"]*"[^"]*")*[^"]*\s') {
+            $escaped = $escaped -replace '(\\+)$', '$1$1'
+        } else {
+            $escaped = ($Value -replace '(\\*)"', '$1$1""') -replace '(\\+)$', '$1$1'
+        }
+    }
+    return $escaped
 }
 
 Write-Host ""

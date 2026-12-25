@@ -15,8 +15,21 @@ $repoRoot = (Resolve-Path (Join-Path $testsDir "..")).Path
 Set-Location $repoRoot
 
 function ConvertTo-NativeArg {
-    param([string]$Value)
-    return ($Value -replace '(\\*)"', '$1$1\"')
+    param(
+        [string]$Value,
+        [switch]$AlwaysQuoted
+    )
+    $escaped = $Value -replace '(\\*)"', '$1$1\"'
+    if ($AlwaysQuoted) {
+        return ($escaped -replace '(\\+)$', '$1$1')
+    }
+    if ($escaped -match '\s') {
+        if ($escaped -match '^([^"]*"[^"]*")*[^"]*\s') {
+            return ($escaped -replace '(\\+)$', '$1$1')
+        }
+        return (($Value -replace '(\\*)"', '$1$1""') -replace '(\\+)$', '$1$1')
+    }
+    return $escaped
 }
 
 function Read-TextFile {
@@ -96,14 +109,14 @@ try {
     # 动态生成随机 GUID 凭据，确保历史中绝对不存在该字符串，且强断言输出原因
     # -------------------------------------------------------------
     Write-Host ""
-    Write-Host "  [测试 1/3] 验证【错误密码】前置拦截与强断言..." -ForegroundColor Yellow
+    Write-Host "  [测试 1/4] 验证【错误密码】前置拦截与强断言..." -ForegroundColor Yellow
     $headBeforeTest1 = (git -C $tmpClone rev-parse HEAD).Trim()
     $fakePassword = "NONEXISTENT_PASS_" + [System.Guid]::NewGuid().ToString("N")
     $fakeAccount  = "NONEXISTENT_ACC_"  + [System.Guid]::NewGuid().ToString("N")
 
     $t1OutPath = Join-Path $tmpClone "test1_stdout.txt"
     $t1ErrPath = Join-Path $tmpClone "test1_stderr.txt"
-    $p1 = Start-Process powershell -ArgumentList "-NoProfile", "-File", "`"$scriptInClone`"", "-Account", "`"$(ConvertTo-NativeArg $fakeAccount)`"", "-Password", "`"$(ConvertTo-NativeArg $fakePassword)`"" -NoNewWindow -Wait -PassThru -RedirectStandardOutput $t1OutPath -RedirectStandardError $t1ErrPath
+    $p1 = Start-Process powershell -ArgumentList "-NoProfile", "-File", "`"$scriptInClone`"", "-Account", "`"$(ConvertTo-NativeArg $fakeAccount -AlwaysQuoted)`"", "-Password", "`"$(ConvertTo-NativeArg $fakePassword -AlwaysQuoted)`"" -NoNewWindow -Wait -PassThru -RedirectStandardOutput $t1OutPath -RedirectStandardError $t1ErrPath
 
     $out1 = Read-TextFile $t1OutPath
     $err1 = Read-TextFile $t1ErrPath
@@ -143,7 +156,7 @@ try {
     # 且全程只在临时克隆里操作，绝不污染真实仓库。
     # -------------------------------------------------------------
     Write-Host ""
-    Write-Host "  [测试 2/3] 验证【凭据清洗】全流程与多重自检..." -ForegroundColor Yellow
+    Write-Host "  [测试 2/4] 验证【凭据清洗】全流程与多重自检..." -ForegroundColor Yellow
 
     # 工具可用性守卫：按 clean_history.ps1 相同顺序分别用 --version 校验 exe 与 module，
     # 避免损坏的 git-filter-repo 垫片跳过 python -m git_filter_repo 回退。
@@ -220,7 +233,7 @@ try {
 
         $t2OutPath = Join-Path $tmpClone "test2_stdout.txt"
         $t2ErrPath = Join-Path $tmpClone "test2_stderr.txt"
-        $p2 = Start-Process powershell -ArgumentList "-NoProfile", "-File", "`"$scriptInClone`"", "-Account", "`"$(ConvertTo-NativeArg $targetAcc)`"", "-Password", "`"$(ConvertTo-NativeArg $targetPass)`"" -NoNewWindow -Wait -PassThru -RedirectStandardOutput $t2OutPath -RedirectStandardError $t2ErrPath
+        $p2 = Start-Process powershell -ArgumentList "-NoProfile", "-File", "`"$scriptInClone`"", "-Account", "`"$(ConvertTo-NativeArg $targetAcc -AlwaysQuoted)`"", "-Password", "`"$(ConvertTo-NativeArg $targetPass -AlwaysQuoted)`"" -NoNewWindow -Wait -PassThru -RedirectStandardOutput $t2OutPath -RedirectStandardError $t2ErrPath
 
         $out2 = Read-TextFile $t2OutPath
         $err2 = Read-TextFile $t2ErrPath
@@ -293,13 +306,13 @@ try {
         Write-Host "  [PASS] 测试 2 通过：全流程成功（退出码 0），凭据/config.json 归零，origin 已恢复，reflog/ORIG_HEAD/filter-repo 已清理且旧对象已回收。" -ForegroundColor Green
 
         # -------------------------------------------------------------
-        # 测试用例 3: 含双引号密码的 round-trip 清洗与 EOF stdin 保护
+        # 测试用例 3: 含空格/双引号/尾部反斜杠密码的 round-trip 清洗与 EOF stdin 保护
         # 使用非 config.json 文件，确保由 --replace-text 与 git log -S
         # 转义逻辑完成定位与替换，而不是被 --invert-paths 掩盖。
         # -------------------------------------------------------------
         Write-Host ""
-        Write-Host "  [测试 3/3] 验证【含双引号密码】round-trip 清洗与空 stdin 容错..." -ForegroundColor Yellow
-        $quotedPass = 'E2E_pass"word123_' + [System.Guid]::NewGuid().ToString("N")
+        Write-Host "  [测试 3/4] 验证【含空格/双引号/尾部反斜杠密码】round-trip 清洗与空 stdin 容错..." -ForegroundColor Yellow
+        $quotedPass = 'E2E_pass "word" 123_' + [System.Guid]::NewGuid().ToString("N") + '\'
         $quotedFile = Join-Path $tmpClone "quoted_leak.txt"
         $quotedKey = "pass" + "word"
         $quotedLine = $quotedKey + "='" + $quotedPass + "'`n"
@@ -308,14 +321,14 @@ try {
             $quotedLine,
             (New-Object System.Text.UTF8Encoding($false)))
         git -C $tmpClone add quoted_leak.txt | Out-Null
-        git -C $tmpClone -c user.name="e2e-test" -c user.email="e2e@local.invalid" commit -m "e2e: plant quoted password" --quiet
+        git -C $tmpClone -c user.name="e2e-test" -c user.email="e2e@local.invalid" commit -m "e2e: plant quoted trailing-backslash password" --quiet
         if ($LASTEXITCODE -ne 0) {
-            Write-Host "  [失败] 无法在隔离克隆中植入含双引号密码测试提交。" -ForegroundColor Red
+            Write-Host "  [失败] 无法在隔离克隆中植入含空格/双引号/尾部反斜杠密码测试提交。" -ForegroundColor Red
             exit 1
         }
         $plantedQuoted = (git -C $tmpClone log --all --oneline "-S$(ConvertTo-NativeArg $quotedPass)")
         if (-not $plantedQuoted) {
-            Write-Host "  [失败] 植入的含双引号密码未出现在历史中，测试前提不成立。" -ForegroundColor Red
+            Write-Host "  [失败] 植入的含空格/双引号/尾部反斜杠密码未出现在历史中，测试前提不成立。" -ForegroundColor Red
             exit 1
         }
 
@@ -324,32 +337,107 @@ try {
         $t3OutPath = Join-Path $tmpClone "test3_stdout.txt"
         $t3ErrPath = Join-Path $tmpClone "test3_stderr.txt"
         [System.IO.File]::WriteAllText($t3InPath, "", (New-Object System.Text.UTF8Encoding($false)))
-        $p3 = Start-Process powershell -ArgumentList "-NoProfile", "-File", "`"$scriptInClone`"", "-Password", "`"$(ConvertTo-NativeArg $quotedPass)`"" -NoNewWindow -Wait -PassThru -RedirectStandardInput $t3InPath -RedirectStandardOutput $t3OutPath -RedirectStandardError $t3ErrPath
+        $p3 = Start-Process powershell -ArgumentList "-NoProfile", "-File", "`"$scriptInClone`"", "-Password", "`"$(ConvertTo-NativeArg $quotedPass -AlwaysQuoted)`"" -NoNewWindow -Wait -PassThru -RedirectStandardInput $t3InPath -RedirectStandardOutput $t3OutPath -RedirectStandardError $t3ErrPath
 
         $out3 = Read-TextFile $t3OutPath
         $err3 = Read-TextFile $t3ErrPath
         if ($p3.ExitCode -ne 0) {
-            Write-Host "  [失败] 含双引号密码清洗失败，退出码 $($p3.ExitCode)。" -ForegroundColor Red
+            Write-Host "  [失败] 含空格/双引号/尾部反斜杠密码清洗失败，退出码 $($p3.ExitCode)。" -ForegroundColor Red
             Write-ProcessFailureOutput -Stdout $out3 -Stderr $err3
             exit 1
         }
         if ($out3 -notmatch "自检全部通过") {
-            Write-Host "  [失败] 含双引号密码清洗未输出自检通过标识！" -ForegroundColor Red
+            Write-Host "  [失败] 含空格/双引号/尾部反斜杠密码清洗未输出自检通过标识！" -ForegroundColor Red
             Write-ProcessFailureOutput -Stdout $out3 -Stderr $err3
             exit 1
         }
         $remainQuoted = (git -C $tmpClone log --all --oneline "-S$(ConvertTo-NativeArg $quotedPass)")
         if ($remainQuoted) {
-            Write-Host "  [失败] 历史中仍残留含双引号密码记录！" -ForegroundColor Red
+            Write-Host "  [失败] 历史中仍残留含空格/双引号/尾部反斜杠密码记录！" -ForegroundColor Red
             exit 1
         }
         $rewrittenQuoted = Read-TextFile $quotedFile
-        if ($rewrittenQuoted -notmatch "REDACTED_CAMPUS_PASSWORD" -or $rewrittenQuoted.Contains($quotedPass)) {
-            Write-Host "  [失败] quoted_leak.txt 未按预期脱敏！实际内容: $rewrittenQuoted" -ForegroundColor Red
+        $expectedQuotedLine = "$quotedKey='REDACTED_CAMPUS_PASSWORD'"
+        if ($rewrittenQuoted.Trim() -ne $expectedQuotedLine -or $rewrittenQuoted.Contains($quotedPass)) {
+            Write-Host "  [失败] quoted_leak.txt 未按预期脱敏！预期: $expectedQuotedLine，实际: $rewrittenQuoted" -ForegroundColor Red
             exit 1
         }
-        Write-Host "  [PASS] 测试 3 通过：含双引号密码（pass`"word123）与空 stdin 容错均通过 round-trip 校验。" -ForegroundColor Green
+        Write-Host "  [PASS] 测试 3 通过：含空格/双引号/尾部反斜杠密码与空 stdin 容错均通过 round-trip 校验。" -ForegroundColor Green
     }
+
+    # -------------------------------------------------------------
+    # 测试用例 4: PS 5.1 原生参数转义矩阵与 Start-Process 尾部反斜杠传参校验
+    # 不依赖 git-filter-repo：验证无空白尾部反斜杠凭据经 Start-Process -AlwaysQuoted
+    # 传入 clean_history.ps1 后被 git log -S 精确命中，并用 git rev-parse --sq-quote
+    # 与真实 git log -S 校验各类引号/空白/反斜杠/中文组合的字节级 round-trip。
+    # -------------------------------------------------------------
+    Write-Host ""
+    Write-Host "  [测试 4/4] 验证【PS 5.1 原生参数转义矩阵】与 Start-Process 无空白尾部反斜杠传参..." -ForegroundColor Yellow
+
+    $argvMatrix = @(
+        'a"b',
+        'a\"b',
+        'abc\',
+        'abc\\',
+        'a b\',
+        'a b\\',
+        ("a`tb\"),
+        'a "b" c\',
+        'a"b c\',
+        ([string]::new([char[]]@(0x4E2D,0x6587)) + ' "' + [string]::new([char[]]@(0x6D4B,0x8BD5)) + '"\'),
+        'pass"word123'
+    )
+    foreach ($sample in $argvMatrix) {
+        $sqGot = (git -C $tmpClone rev-parse --sq-quote "-S$(ConvertTo-NativeArg $sample)")
+        $sqExp = " '" + ("-S$sample" -replace "'", "'\''") + "'"
+        if ($LASTEXITCODE -ne 0 -or $sqGot -ne $sqExp) {
+            Write-Host "  [失败] git 原生 argv 精确往返失败！样例: [$sample] 预期: [$sqExp] 实际: [$sqGot]" -ForegroundColor Red
+            exit 1
+        }
+    }
+
+    # 植入无空白尾部反斜杠凭据（如 abc\）与含空格/引号/反斜杠/中文矩阵，校验真实 git log -S
+    # 以及 Start-Process -AlwaysQuoted 向 clean_history.ps1 传参时尾部 \ 不被误转为 "。
+    $trailBsPass = 'E2E_bs_only_' + [System.Guid]::NewGuid().ToString("N") + '\'
+    $trailBsLines = [System.Collections.Generic.List[string]]::new()
+    $trailBsLines.Add("token=$trailBsPass")
+    for ($idx = 0; $idx -lt $argvMatrix.Count; $idx++) {
+        $trailBsLines.Add("case_${idx}_$($argvMatrix[$idx])")
+    }
+    $trailBsFile = Join-Path $tmpClone "argv_matrix.txt"
+    [System.IO.File]::WriteAllText(
+        $trailBsFile,
+        (($trailBsLines -join "`n") + "`n"),
+        (New-Object System.Text.UTF8Encoding($false)))
+    git -C $tmpClone add argv_matrix.txt | Out-Null
+    git -C $tmpClone -c user.name="e2e-test" -c user.email="e2e@local.invalid" commit -m "e2e: plant trailing-backslash and argv matrix" --quiet
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host "  [失败] 无法在隔离克隆中植入尾部反斜杠测试提交。" -ForegroundColor Red
+        exit 1
+    }
+
+    for ($idx = 0; $idx -lt $argvMatrix.Count; $idx++) {
+        $needle = "case_${idx}_$($argvMatrix[$idx])"
+        $matrixHit = (git -C $tmpClone log --all --oneline "-S$(ConvertTo-NativeArg $needle)")
+        if ($LASTEXITCODE -ne 0 -or -not $matrixHit) {
+            Write-Host "  [失败] 真实 git log -S 未命中转义矩阵样例 #$idx`: [$needle]" -ForegroundColor Red
+            exit 1
+        }
+    }
+
+    $t4FakeAcc = "NONEXISTENT_ACC_" + [System.Guid]::NewGuid().ToString("N")
+    $t4OutPath = Join-Path $tmpClone "test4_stdout.txt"
+    $t4ErrPath = Join-Path $tmpClone "test4_stderr.txt"
+    $p4 = Start-Process powershell -ArgumentList "-NoProfile", "-File", "`"$scriptInClone`"", "-Password", "`"$(ConvertTo-NativeArg $trailBsPass -AlwaysQuoted)`"", "-Account", "`"$(ConvertTo-NativeArg $t4FakeAcc -AlwaysQuoted)`"" -NoNewWindow -Wait -PassThru -RedirectStandardOutput $t4OutPath -RedirectStandardError $t4ErrPath
+
+    $out4 = Read-TextFile $t4OutPath
+    $err4 = Read-TextFile $t4ErrPath
+    if ($p4.ExitCode -ne 1 -or $out4 -notmatch "已在 Git 历史中精确定位到旧密码记录" -or $out4 -notmatch "目标旧账号在 Git 全历史中未找到任何匹配记录") {
+        Write-Host "  [失败] Start-Process 传入无空白尾部反斜杠密码（$trailBsPass）未能被 clean_history.ps1 精确命中！退出码: $($p4.ExitCode)" -ForegroundColor Red
+        Write-ProcessFailureOutput -Stdout $out4 -Stderr $err4
+        exit 1
+    }
+    Write-Host "  [PASS] 测试 4 通过：$($argvMatrix.Count) 组原生 argv 边界用例与 Start-Process 无空白尾部反斜杠传参全部校验通过。" -ForegroundColor Green
 
     # -------------------------------------------------------------
     # 隔离核验: 确认真实主仓库未受任何影响
@@ -366,7 +454,7 @@ try {
     Write-Host "============================================================" -ForegroundColor Green
     if ($skippedTests -gt 0) {
         # 不能报 100%：如实标注被跳过的用例，避免「测试全绿」掩盖未覆盖的路径。
-        Write-Host "  [PARTIAL] 已通过：错误密码拦截 + 主仓库隔离核验。" -ForegroundColor Yellow
+        Write-Host "  [PARTIAL] 已通过：错误密码拦截 + 原生参数转义核验 + 主仓库隔离核验。" -ForegroundColor Yellow
         Write-Host "  [PARTIAL] 已跳过：$skippedTests 个用例（通常为缺少 git-filter-repo 工具）。" -ForegroundColor Yellow
         Write-Host "            （清洗主路径现通过隔离克隆内植入虚构凭据验证，不再依赖真实历史泄露记录）" -ForegroundColor Yellow
     } else {
