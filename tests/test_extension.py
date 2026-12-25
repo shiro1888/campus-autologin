@@ -2354,7 +2354,7 @@ for (const [label, decode] of [['background.js', loadBackground()], ['content.js
   ];
   for (const seq of edgeCases) {
     const bytes = new Uint8Array(seq);
-    for (const decl of ['gbk', '', 'utf-8', 'gb18030', 'big5']) {
+    for (const decl of ['gbk', '', 'utf-8', 'unicode-1-1-utf-8', 'gb18030', 'cp936', 'windows-936', 'x-gbk', 'gb_2312-80', 'big5']) {
       let a, b, ea = null, eb = null;
       try { a = bgDecode(bytes, decl); } catch (e) { ea = e.message; }
       try { b = ctDecode(bytes, decl); } catch (e) { eb = e.message; }
@@ -6910,6 +6910,424 @@ const cSrc = fs.readFileSync(path.join(process.argv[1], 'content.js'), 'utf8');
             "typeof e.key === 'string' && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 's'",
             keydown_match.group(1),
         )
+
+    def test_decode_portal_bytes_gbk_and_utf8_aliases(self):
+        """回归守卫：normalizeEnc / decodePortalBytes 必须折叠常见 GBK 别名与 unicode-1-1-utf-8。
+
+        WHATWG GBK 标签（x-gbk / gb_2312 / gb_2312-80 / csgb2312 / chinese / iso-ir-58 /
+        csiso58gb231280）与 Windows/IIS/Java 常见响应头（cp936 / windows-936 / ms936）
+        在 background.js 与 content.js 两端均须归一为 'gbk'，使「系统忙」「郑伟」等
+        2 字节 GBK/UTF-8 碰撞字不再解码为拉丁/希腊乱码，同时错标 UTF-8 中文仍按 UTF-8 还原。
+        """
+        import subprocess
+        node_script = r"""
+const fs = require('fs');
+const vm = require('vm');
+const path = require('path');
+const assert = require('assert');
+const EXT = process.argv[1];
+
+const GBK_ALIASES = [
+  'cp936', 'windows-936', 'ms936', 'x-gbk', 'gb_2312',
+  'gb_2312-80', 'csgb2312', 'chinese', 'iso-ir-58', 'csiso58gb231280'
+];
+
+function loadBackground() {
+  let src = fs.readFileSync(path.join(EXT, 'background.js'), 'utf8');
+  src += '\nglobalThis.__exports = { decodePortalBytes, normalizeEnc };';
+  const sb = {
+    console: { log() {}, warn() {}, error() {} },
+    chrome: {
+      storage: { local: { get: (a, cb) => { if (cb) cb({}); return Promise.resolve({}); },
+        set: (p, cb) => { if (cb) cb(); return Promise.resolve(); } } },
+      runtime: { onInstalled: { addListener() {} }, onStartup: { addListener() {} },
+        onMessage: { addListener() {} }, getManifest: () => ({ version: 't' }), lastError: null },
+      alarms: { onAlarm: { addListener() {} }, get: async () => null, create: async () => {} },
+      action: { setBadgeText() {}, setBadgeBackgroundColor() {} }, commands: null
+    },
+    setTimeout: () => 1, clearTimeout() {},
+    setInterval: () => 0, clearInterval() {},
+    Date, Math, JSON, Promise, Number, String, Array, Object, RegExp,
+    parseInt, parseFloat, isNaN, Boolean, Set, Map, Error,
+    TextDecoder, AbortController, Uint8Array, ArrayBuffer, URLSearchParams,
+    fetch: async () => { throw new Error('unused'); }
+  };
+  sb.globalThis = sb;
+  vm.createContext(sb);
+  vm.runInContext(src, sb);
+  return sb.__exports;
+}
+
+function loadContent() {
+  let src = fs.readFileSync(path.join(EXT, 'content.js'), 'utf8');
+  const idx = src.lastIndexOf('})();');
+  src = src.slice(0, idx) + '__export({ decodePortalBytes, normalizeEnc });\n' + src.slice(idx);
+  let exported = null;
+  const sb = {
+    console: { log() {}, warn() {}, error() {} },
+    setTimeout: () => 1, clearTimeout() {}, setInterval: () => 1, clearInterval() {},
+    document: { readyState: 'loading', addEventListener() {} },
+    window: { addEventListener() {}, removeEventListener() {} },
+    chrome: { runtime: { lastError: null, sendMessage() {} },
+      storage: { local: { get: (d, cb) => cb(d) } } },
+    navigator: {}, AbortController, TextDecoder, Uint8Array, Promise,
+    Date, Math, JSON, String, Number, Object, Array, RegExp, Error,
+    fetch: async () => { throw new Error('unused'); },
+    __export: (o) => { exported = o; }
+  };
+  vm.createContext(sb);
+  vm.runInContext(src, sb);
+  return exported;
+}
+
+const collisionCases = [
+  ['系统忙', [0xcf, 0xb5, 0xcd, 0xb3, 0xc3, 0xa6]],
+  ['郑伟', [0xd6, 0xa3, 0xce, 0xb0]]
+];
+const prefix = Array.from(Buffer.from('dr1001({"result":0,"msga":"', 'ascii'));
+const suffix = Array.from(Buffer.from('"})', 'ascii'));
+const mislabeledUtf8Texts = ['系统忙', '郑伟', '密码错误', '错误，请重试。'];
+const realGbkPasswordErr = new Uint8Array([0xc3, 0xdc, 0xc2, 0xeb, 0xb4, 0xed, 0xce, 0xf3]);
+
+for (const [label, api] of [['background.js', loadBackground()], ['content.js', loadContent()]]) {
+  // 1) normalizeEnc 折叠全部 10 个 GBK 别名与 unicode-1-1-utf-8（含大小写与首尾空白）
+  for (const alias of GBK_ALIASES) {
+    assert.strictEqual(api.normalizeEnc(alias), 'gbk', label + ' normalizeEnc(' + alias + ')');
+    assert.strictEqual(
+      api.normalizeEnc('  ' + alias.toUpperCase() + '  '),
+      'gbk',
+      label + ' normalizeEnc(upper ' + alias + ')'
+    );
+  }
+  assert.strictEqual(api.normalizeEnc('utf8'), 'utf-8', label + ' normalizeEnc(utf8)');
+  assert.strictEqual(api.normalizeEnc('unicode-1-1-utf-8'), 'utf-8', label + ' normalizeEnc(unicode-1-1-utf-8)');
+  assert.strictEqual(api.normalizeEnc(' UNICODE-1-1-UTF-8 '), 'utf-8', label + ' normalizeEnc(upper unicode-1-1-utf-8)');
+  for (const protoName of ['toString', 'constructor', '__proto__']) {
+    assert.strictEqual(api.normalizeEnc(protoName), protoName.toLowerCase(), label + ' proto-safe ' + protoName);
+  }
+
+  // 2) 全部 GBK 别名下，「系统忙」「郑伟」原始字节与 JSONP 均正确解码为中文
+  for (const alias of GBK_ALIASES) {
+    for (const variant of [alias, alias.toUpperCase()]) {
+      for (const [expected, raw] of collisionCases) {
+        const outRaw = api.decodePortalBytes(new Uint8Array(raw), variant);
+        assert.strictEqual(
+          outRaw, expected,
+          label + ' raw "' + expected + '" declared=' + variant + ' -> ' + JSON.stringify(outRaw)
+        );
+        const outJsonp = api.decodePortalBytes(new Uint8Array(prefix.concat(raw, suffix)), variant);
+        assert.strictEqual(
+          outJsonp,
+          'dr1001({"result":0,"msga":"' + expected + '"})',
+          label + ' jsonp "' + expected + '" declared=' + variant + ' -> ' + JSON.stringify(outJsonp)
+        );
+      }
+      // 3) 错标为任意 GBK 别名的 UTF-8 中文仍按 UTF-8 还原
+      for (const text of mislabeledUtf8Texts) {
+        const utf8Bytes = new Uint8Array(Buffer.from(text, 'utf8'));
+        const out = api.decodePortalBytes(utf8Bytes, variant);
+        assert.strictEqual(
+          out, text,
+          label + ' mislabeled UTF-8 "' + text + '" declared=' + variant + ' -> ' + JSON.stringify(out)
+        );
+      }
+    }
+  }
+
+  // 4) unicode-1-1-utf-8 声明下 UTF-8（含非 CJK）按 UTF-8 解码，非 UTF-8 GBK 仍可回退
+  assert.strictEqual(
+    api.decodePortalBytes(new Uint8Array(Buffer.from('系统忙', 'utf8')), 'unicode-1-1-utf-8'),
+    '系统忙',
+    label + ' unicode-1-1-utf-8 CJK'
+  );
+  assert.strictEqual(
+    api.decodePortalBytes(new Uint8Array(Buffer.from('café', 'utf8')), 'unicode-1-1-utf-8'),
+    'café',
+    label + ' unicode-1-1-utf-8 latin'
+  );
+  assert.strictEqual(
+    api.decodePortalBytes(realGbkPasswordErr, 'unicode-1-1-utf-8'),
+    '密码错误',
+    label + ' unicode-1-1-utf-8 GBK fallback'
+  );
+}
+
+console.log('GBK_ALIASES_OK');
+"""
+        res = subprocess.run(
+            ["node", "-e", node_script, EXT_DIR],
+            capture_output=True, text=True, encoding="utf-8", timeout=20
+        )
+        self.assertEqual(res.returncode, 0, f"GBK/UTF-8 别名解码回归失败:\n{res.stderr}\n{res.stdout}")
+        self.assertIn("GBK_ALIASES_OK", res.stdout)
+
+    def test_content_paused_suppresses_local_and_locked_online_short_circuits(self):
+        """回归守卫：proceedLocalCheck 与 withLock alreadyOnline 均须在 online 后复查 manualLogout。
+
+        若 checkStatus() 异步解析为在线前 manualLogout 已翻为 true：
+        1. proceedLocalCheck 不得补报 contentResult，也不得进入表单流程；
+        2. withLock alreadyOnline 不得补报 contentResult，不得提交表单，且必须隐藏 HUD、
+           携带令牌干净释放认证锁并清理心跳定时器与页面卸载监听。
+        同时包含 manualLogout=false 的对照用例，防止短路逻辑退化导致假绿。
+        """
+        import subprocess
+        node_script = r"""
+const fs = require('fs');
+const vm = require('vm');
+const path = require('path');
+const assert = require('assert');
+const cSrc = fs.readFileSync(path.join(process.argv[1], 'content.js'), 'utf8');
+
+async function runProceedLocalCheckCase(flipPausedBeforeResolve) {
+  const reports = [];
+  let manualLogout = false;
+  let formLookups = 0;
+  let acquireLockCalls = 0;
+  let chkCalls = 0;
+  let resolveChk = null;
+
+  const chrome = {
+    runtime: {
+      lastError: null,
+      sendMessage: (msg, cb) => {
+        if (msg.type === 'status') {
+          chrome.runtime.lastError = { message: 'Receiving end does not exist' };
+          cb && cb(undefined);
+          chrome.runtime.lastError = null;
+          return;
+        }
+        if (msg.type === 'acquireAuthLock') {
+          acquireLockCalls += 1;
+          cb && cb({ ok: true, token: 't1' });
+          return;
+        }
+        if (msg.type === 'contentResult') {
+          reports.push(msg.result);
+          cb && cb({ ok: true });
+          return;
+        }
+        cb && cb({ ok: true });
+      }
+    },
+    storage: {
+      local: {
+        get: (_d, cb) => cb({
+          account: 'u1', password: 'p1', isp: '1', contentAutoFill: true, manualLogout
+        })
+      }
+    }
+  };
+
+  const cCtx = {
+    console: { log() {}, warn() {}, error() {} },
+    setTimeout, clearTimeout,
+    setInterval, clearInterval,
+    URLSearchParams, TextDecoder, TextEncoder, Uint8Array, Promise, Date, Math, Object, String, Number, Array, RegExp, Error,
+    Event: function () {},
+    AbortController: class { constructor() { this.signal = {}; } abort() {} },
+    fetch: (url) => {
+      if (url.includes('/drcom/chkstatus')) {
+        chkCalls += 1;
+        return new Promise((resolve) => {
+          resolveChk = () => resolve({
+            headers: { get: () => 'application/javascript; charset=utf-8' },
+            arrayBuffer: async () => new TextEncoder().encode('dr1001({"result":1});').buffer
+          });
+        });
+      }
+      return Promise.reject(new Error('unexpected fetch: ' + url));
+    },
+    document: {
+      readyState: 'complete',
+      body: { innerText: '', appendChild() {} },
+      head: { appendChild() {} },
+      documentElement: { appendChild() {} },
+      addEventListener() {},
+      createElement: () => ({ id: '', style: {}, setAttribute() {}, lastElementChild: {} }),
+      getElementById: () => null,
+      querySelector: () => { formLookups += 1; return null; },
+      querySelectorAll: () => { formLookups += 1; return []; }
+    },
+    window: null,
+    addEventListener() {},
+    removeEventListener() {},
+    getComputedStyle: () => ({ visibility: 'visible' }),
+    chrome
+  };
+  cCtx.window = cCtx;
+  vm.runInNewContext(cSrc, cCtx);
+
+  const deadline = Date.now() + 1000;
+  while (!resolveChk && Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 5));
+  }
+  assert.strictEqual(chkCalls, 1, 'proceedLocalCheck 应发起 1 次 checkStatus()');
+  if (flipPausedBeforeResolve) manualLogout = true;
+  resolveChk();
+  await new Promise((r) => setTimeout(r, 30));
+
+  assert.strictEqual(formLookups, 0, 'proceedLocalCheck 命中在线短路后不得查询表单');
+  assert.strictEqual(acquireLockCalls, 0, 'proceedLocalCheck 命中在线短路后不得抢锁');
+  if (flipPausedBeforeResolve) {
+    assert.strictEqual(reports.length, 0, 'manualLogout=true 时 proceedLocalCheck 不得上报 contentResult');
+  } else {
+    assert.strictEqual(reports.length, 1, 'manualLogout=false 时 proceedLocalCheck 应正常上报在线');
+    assert.deepStrictEqual({ ...reports[0] }, {
+      ok: true, online: true, message: '页面加载时已在线，无需登录'
+    });
+  }
+}
+
+async function runLockedAlreadyOnlineCase(flipPausedBeforeResolve) {
+  const reports = [];
+  const releasedTokens = [];
+  const winListeners = {};
+  const activeTimers = new Set();
+  let manualLogout = false;
+  let btnClicks = 0;
+  let hudRemoved = false;
+  let chkCalls = 0;
+  let resolveChk = null;
+
+  const fakeBtn = {
+    type: 'button', name: '0MKKey', offsetWidth: 80, offsetHeight: 30, form: null,
+    click() { btnClicks += 1; }
+  };
+  const fakeInput = {
+    type: 'text', value: '', offsetWidth: 120, offsetHeight: 24, form: null, dispatchEvent() {}
+  };
+  const hudNode = {
+    id: 'campus-login-hud',
+    style: {},
+    setAttribute() {},
+    parentNode: { removeChild() { hudRemoved = true; } },
+    lastElementChild: {}
+  };
+
+  const cCtx = {
+    console: { log() {}, warn() {}, error() {} },
+    setTimeout, clearTimeout,
+    setInterval: (fn, ms) => {
+      const id = setInterval(fn, ms);
+      activeTimers.add(id);
+      return id;
+    },
+    clearInterval: (id) => {
+      activeTimers.delete(id);
+      clearInterval(id);
+    },
+    URLSearchParams, TextDecoder, TextEncoder, Uint8Array, Promise, Date, Math, Object, String, Number, Array, RegExp, Error,
+    Event: function () {},
+    AbortController: class { constructor() { this.signal = {}; } abort() {} },
+    fetch: (url) => {
+      if (url.includes('/drcom/chkstatus')) {
+        chkCalls += 1;
+        return new Promise((resolve) => {
+          resolveChk = () => resolve({
+            headers: { get: () => 'application/javascript; charset=utf-8' },
+            arrayBuffer: async () => new TextEncoder().encode('dr1001({"result":1});').buffer
+          });
+        });
+      }
+      return Promise.reject(new Error('unexpected fetch: ' + url));
+    },
+    document: {
+      readyState: 'complete',
+      body: { innerText: '', appendChild() {} },
+      head: { appendChild() {} },
+      documentElement: { appendChild() {} },
+      addEventListener() {},
+      createElement: () => ({ id: '', style: {}, setAttribute() {}, lastElementChild: {} }),
+      getElementById: (id) => (id === 'campus-login-hud' ? hudNode : null),
+      querySelector: () => null,
+      querySelectorAll: (sel) => {
+        if (sel.includes('DDDDD') || sel.includes('upass')) return [fakeInput];
+        if (sel.includes('0MKKey')) return [fakeBtn];
+        return [];
+      }
+    },
+    window: null,
+    addEventListener: (ev, fn) => { (winListeners[ev] = winListeners[ev] || []).push(fn); },
+    removeEventListener: (ev, fn) => {
+      if (!winListeners[ev]) return;
+      winListeners[ev] = winListeners[ev].filter((f) => f !== fn);
+    },
+    getComputedStyle: () => ({ visibility: 'visible' }),
+    chrome: {
+      runtime: {
+        lastError: null,
+        sendMessage: (msg, cb) => {
+          if (msg.type === 'status') cb({ online: false, running: false, manualLogout: false });
+          else if (msg.type === 'acquireAuthLock') cb({ ok: true, token: 't1' });
+          else if (msg.type === 'releaseAuthLock') {
+            releasedTokens.push(msg.token);
+            cb && cb({ ok: true });
+          } else if (msg.type === 'contentResult') {
+            reports.push(msg.result);
+            cb && cb({ ok: true });
+          } else {
+            cb && cb({ ok: true });
+          }
+        }
+      },
+      storage: {
+        local: {
+          get: (_d, cb) => cb({
+            account: 'u1', password: 'p1', isp: '1', contentAutoFill: true, manualLogout
+          })
+        }
+      }
+    }
+  };
+  cCtx.window = cCtx;
+  vm.runInNewContext(cSrc, cCtx);
+
+  const deadline = Date.now() + 1000;
+  while (!resolveChk && Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 5));
+  }
+  assert.strictEqual(chkCalls, 1, 'withLock 应发起 1 次 alreadyOnline checkStatus()');
+  assert.strictEqual(activeTimers.size, 1, '持锁期间应存在 1 个续租心跳定时器');
+
+  if (flipPausedBeforeResolve) manualLogout = true;
+  resolveChk();
+
+  const relDeadline = Date.now() + 1000;
+  while (releasedTokens.length === 0 && Date.now() < relDeadline) {
+    await new Promise((r) => setTimeout(r, 5));
+  }
+  await new Promise((r) => setTimeout(r, 20));
+
+  assert.strictEqual(hudRemoved, true, 'alreadyOnline 命中后应调用 hideHud()');
+  assert.strictEqual(btnClicks, 0, 'alreadyOnline 命中后不得点击登录按钮提交表单');
+  assert.deepStrictEqual(releasedTokens, ['t1'], 'alreadyOnline 返回后必须携带令牌释放锁一次');
+  assert.strictEqual(activeTimers.size, 0, '释放锁后必须清理续租心跳定时器');
+  assert.strictEqual((winListeners.pagehide || []).length, 0, '释放锁后必须移除 pagehide 监听');
+  assert.strictEqual((winListeners.beforeunload || []).length, 0, '释放锁后必须移除 beforeunload 监听');
+  if (flipPausedBeforeResolve) {
+    assert.strictEqual(reports.length, 0, 'manualLogout=true 时 alreadyOnline 不得上报 contentResult');
+  } else {
+    assert.strictEqual(reports.length, 1, 'manualLogout=false 时 alreadyOnline 应正常上报在线');
+    assert.deepStrictEqual({ ...reports[0] }, {
+      ok: true, online: true, message: '页面加载时已在线，无需登录'
+    });
+  }
+}
+
+(async () => {
+  await runProceedLocalCheckCase(true);
+  await runProceedLocalCheckCase(false);
+  await runLockedAlreadyOnlineCase(true);
+  await runLockedAlreadyOnlineCase(false);
+  console.log('CONTENT_PAUSED_SHORT_CIRCUITS_OK');
+})().catch((e) => { console.error(e); process.exit(1); });
+"""
+        res = subprocess.run(
+            ["node", "-e", node_script, EXT_DIR],
+            capture_output=True, text=True, encoding="utf-8", timeout=20
+        )
+        self.assertEqual(res.returncode, 0, f"content.js paused 短路回归失败:\n{res.stderr}\n{res.stdout}")
+        self.assertIn("CONTENT_PAUSED_SHORT_CIRCUITS_OK", res.stdout)
 
 
 if __name__ == "__main__":

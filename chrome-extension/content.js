@@ -112,10 +112,27 @@
     return DECODER_CACHE[key];
   }
 
-  /** 归一化编码名：utf8 -> utf-8，统一小写 */
+  /** 归一化编码名：统一小写并折叠常见 UTF-8 / GBK 别名 */
   function normalizeEnc(enc) {
     const e = String(enc || '').toLowerCase().trim();
-    return e === 'utf8' ? 'utf-8' : e;
+    switch (e) {
+      case 'utf8':
+      case 'unicode-1-1-utf-8':
+        return 'utf-8';
+      case 'cp936':
+      case 'windows-936':
+      case 'ms936':
+      case 'x-gbk':
+      case 'gb_2312':
+      case 'gb_2312-80':
+      case 'csgb2312':
+      case 'chinese':
+      case 'iso-ir-58':
+      case 'csiso58gb231280':
+        return 'gbk';
+      default:
+        return e;
+    }
   }
 
   /**
@@ -753,9 +770,12 @@
       }
 
       function proceedLocalCheck() {
-        checkStatus().then(function (online) {
+        checkStatus().then(async function (online) {
           if (online) {
-            report({ ok: true, online: true, message: '页面加载时已在线，无需登录' });
+            const cur = await getSettings();
+            if (!cur.paused) {
+              report({ ok: true, online: true, message: '页面加载时已在线，无需登录' });
+            }
             return;
           }
           proceedWithForm();
@@ -778,7 +798,10 @@
             const alreadyOnline = await checkStatus().catch(function () { return false; });
             if (alreadyOnline) {
               hideHud();
-              report({ ok: true, online: true, message: '页面加载时已在线，无需登录' });
+              const cur = await getSettings();
+              if (!cur.paused) {
+                report({ ok: true, online: true, message: '页面加载时已在线，无需登录' });
+              }
               return;
             }
             if (!isLocked()) return;
