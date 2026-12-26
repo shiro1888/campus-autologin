@@ -19,11 +19,13 @@ function ConvertTo-NativeArg {
         [string]$Value,
         [switch]$AlwaysQuoted
     )
-    if ($PSVersionTable.PSVersion.Major -ge 7) { return $Value }
     $escaped = $Value -replace '(\\*)"', '$1$1\"'
     if ($AlwaysQuoted) {
+        # Start-Process 只负责把参数拼给子 PowerShell；Windows / Standard 原生 argv
+        # 模式适用于子进程调用 git，而不是这里向 PowerShell 传参。
         return ($escaped -replace '(\\+)$', '$1$1')
     }
+    if ($PSVersionTable.PSVersion.Major -ge 7) { return $Value }
     if ($escaped -match '\s') {
         if ($escaped -match '^([^"]*"[^"]*")*[^"]*\s') {
             return ($escaped -replace '(\\+)$', '$1$1')
