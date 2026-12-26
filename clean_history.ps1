@@ -82,8 +82,10 @@ function Invoke-FilterRepo {
 # 若所有空白均位于奇数个双引号之后，PS 5.1 会误判为「已在引号内」而不加外层引号。
 # 常规场景按 MSVC 规则转义双引号，在会被外包引号时翻倍末尾反斜杠；仅当所有空白均被
 # 奇数个双引号前置时改用 MSVC/UCRT/MinGW 的双写引号（""），保证空白前引号数为偶数。
+# PowerShell 7+ 会按 $PSNativeCommandArgumentPassing 自行转义，不能套用 PS 5.1 的补偿规则。
 function ConvertTo-NativeArg {
     param([string]$Value)
+    if ($PSVersionTable.PSVersion.Major -ge 7) { return $Value }
     $escaped = $Value -replace '(\\*)"', '$1$1\"'
     if ($escaped -match '\s') {
         if ($escaped -match '^([^"]*"[^"]*")*[^"]*\s') {

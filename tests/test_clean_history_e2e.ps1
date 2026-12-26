@@ -19,6 +19,7 @@ function ConvertTo-NativeArg {
         [string]$Value,
         [switch]$AlwaysQuoted
     )
+    if ($PSVersionTable.PSVersion.Major -ge 7) { return $Value }
     $escaped = $Value -replace '(\\*)"', '$1$1\"'
     if ($AlwaysQuoted) {
         return ($escaped -replace '(\\+)$', '$1$1')
@@ -438,6 +439,38 @@ try {
         exit 1
     }
     Write-Host "  [PASS] 测试 4 通过：$($argvMatrix.Count) 组原生 argv 边界用例与 Start-Process 无空白尾部反斜杠传参全部校验通过。" -ForegroundColor Green
+
+    # PS 7 已自行处理原生 argv；若套用 PS 5.1 的补偿规则会把含引号密码传坏。
+    if (Get-Command pwsh -ErrorAction SilentlyContinue) {
+        Write-Host "  [扩展] 验证 PowerShell 7 的 Windows / Standard 原生参数传递..." -ForegroundColor Yellow
+        $ps7Probe = @'
+$scriptText = [System.IO.File]::ReadAllText($args[0], [System.Text.Encoding]::UTF8)
+$start = $scriptText.IndexOf('function ConvertTo-NativeArg {')
+$end = $scriptText.IndexOf("`n}", $start)
+if ($start -lt 0 -or $end -lt 0) { throw 'ConvertTo-NativeArg 函数不完整' }
+Invoke-Expression $scriptText.Substring($start, $end + 2 - $start)
+$samples = @('a"b', 'a b\', 'a "b" c\', 'a"b c\', 'abc\', 'a b', 'a\"b')
+foreach ($sample in $samples) {
+    $arg = "-S$(ConvertTo-NativeArg $sample)"
+    $got = (git -C $args[1] rev-parse --sq-quote $arg)
+    $exp = " '" + ("-S$sample" -replace "'", "'\''") + "'"
+    if ($LASTEXITCODE -ne 0 -or $got -ne $exp) { throw "PS 7 argv 失配 [$sample]" }
+}
+'@
+        foreach ($mode in @('Windows', 'Standard')) {
+            $ps7Path = Join-Path $tmpClone "ps7_$mode.ps1"
+            [System.IO.File]::WriteAllText($ps7Path, ('$PSNativeCommandArgumentPassing = "' + $mode + '"' + "`n" + $ps7Probe), (New-Object System.Text.UTF8Encoding($false)))
+            $ps7OutPath = Join-Path $tmpClone "ps7_${mode}_stdout.txt"
+            $ps7ErrPath = Join-Path $tmpClone "ps7_${mode}_stderr.txt"
+            $ps7Proc = Start-Process pwsh -ArgumentList "-NoProfile", "-File", "`"$ps7Path`"", "`"$scriptInClone`"", "`"$tmpClone`"" -NoNewWindow -Wait -PassThru -RedirectStandardOutput $ps7OutPath -RedirectStandardError $ps7ErrPath
+            if ($ps7Proc.ExitCode -ne 0) {
+                Write-Host "  [失败] PowerShell 7 $mode 模式参数传递失败。" -ForegroundColor Red
+                Write-ProcessFailureOutput -Stdout (Read-TextFile $ps7OutPath) -Stderr (Read-TextFile $ps7ErrPath)
+                exit 1
+            }
+        }
+        Write-Host "  [PASS] PowerShell 7 两种原生参数模式均通过。" -ForegroundColor Green
+    }
 
     # -------------------------------------------------------------
     # 隔离核验: 确认真实主仓库未受任何影响

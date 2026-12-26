@@ -6282,6 +6282,12 @@ const extDir = process.argv[1];
         options_js = read_rel("chrome-extension", "options.js")
         content_js = read_rel("chrome-extension", "content.js")
         clean_ps1 = read_rel("clean_history.ps1")
+        clean_e2e = read_rel("tests", "test_clean_history_e2e.ps1")
+
+        # PS 7+ 已自行处理原生 argv，再套用 PS 5.1 的补偿会让含引号密码失配。
+        version_guard = "if ($PSVersionTable.PSVersion.Major -ge 7) { return $Value }"
+        self.assertIn(version_guard, clean_ps1)
+        self.assertIn(version_guard, clean_e2e)
 
         # 1) 结构守卫：clean_history.ps1 -AllowFail 返回值必须校验 $LASTEXITCODE -eq 0
         self.assertIn(
