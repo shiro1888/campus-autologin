@@ -454,7 +454,7 @@ foreach ($sample in $samples) {
     $arg = "-S$(ConvertTo-NativeArg $sample)"
     $got = (git -C $args[1] rev-parse --sq-quote $arg)
     $exp = " '" + ("-S$sample" -replace "'", "'\''") + "'"
-    if ($LASTEXITCODE -ne 0 -or $got -ne $exp) { throw "PS 7 argv 失配 [$sample]" }
+    if ($LASTEXITCODE -ne 0 -or $got -ne $exp) { throw "PS 7 argv 失配 [$sample] arg=[$arg] got=[$got] exp=[$exp]" }
 }
 '@
         foreach ($mode in @('Windows', 'Standard')) {
